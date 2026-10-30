@@ -358,11 +358,20 @@ object NavigationLiveManager {
             else -> rawLine2
         }
 
+        // ============ 距离只出现一次（2026-10-30 用户反馈）============
+        //
+        // 用户看到锁屏岛写成「111米后直行 · 111m」，主行已经带距离，右侧又贴一遍。
+        // core 里含距离时把 time 清空；只有「沿立冬路直行」这种
+        // 距离被剥离出去的句式才需要右侧补一个「112m」。
+        val coreHasDistance = Regex("\\d+(?:\\.\\d+)?\\s*(?:米|公里|千米|km|m\\b)")
+            .containsMatchIn(coreText)
+
         return ChipCardSpec(
             lead = d.appName,
             leadSub = d.mode?.let { "${it}导航" }
                 ?: NavigationNotificationHandler.typeLabel(type),
-            time = timeLabel,
+            time = if (type == NavigationNotificationHandler.TYPE_NAVIGATION && coreHasDistance) ""
+            else timeLabel,
             core = coreText,
             line2 = line2Text,
             // 导航卡不再放脚注：脚注原本填的就是 core 本身，展开后

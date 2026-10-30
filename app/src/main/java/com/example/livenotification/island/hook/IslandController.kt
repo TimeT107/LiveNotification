@@ -1747,9 +1747,17 @@ class IslandController(
     private fun liveIconFor(
         item: com.example.livenotification.island.live.LiveFeed.Item
     ): android.graphics.drawable.Drawable? {
-        if (liveIconKey == item.key) return liveIconCache
+        // ⚠ 缓存键不能只用通知 key（导航永远是 1101）：
+        // 图标本身是 TurnGlyph 按 turnAction 现画的，只按 key 缓存会让**第一个**箭头
+        // 永久留在岛上 —— 实测「40米后左转」还顶着直行 ↑。
+        // 距离不进键：剥掉「112米/1.2km」后转向没变就不重建位图。
+        val glyphKey = item.spec.core.replace(
+            Regex("\\d+(?:\\.\\d+)?\\s*(?:米|公里|千米|km|m)"), ""
+        ).trim()
+        val cacheKey = item.key + "#" + glyphKey
+        if (liveIconKey == cacheKey) return liveIconCache
         val d = item.smallIcon?.let { loadIcon(it) }
-        liveIconKey = item.key
+        liveIconKey = cacheKey
         liveIconCache = d
         return d
     }
@@ -1912,6 +1920,23 @@ class IslandController(
         v.setTexts(snap.title, snap.artist)
         v.setArt(snap.albumArt)
         v.setPlaying(snap.playing)
+    }
+
+    /**
+     * 系统 chip 被点开时调用（SHADE.ROW.HIDE 里接线）。
+     *
+     * 背景：用户要求"我们自己的通知卡不要出现在通知栏里"，可点 chip 展开的
+     * 正是那一行 —— 藏了就是空白。所以把承载者换成岛：点开的瞬间岛展开成中岛，
+     * 内容与那张卡同源（同一个 ChipCardSpec），通知栏里则始终没有这张卡。
+     *
+     * 只在岛当前正在显示媒体/实时内容时展开；否则点了也是"没东西可看"。
+     */
+    fun expandFromChipClick() {
+        handler.post {
+            val v = island ?: return@post
+            if (v.state != IslandView.STATE_MEDIA && v.state != IslandView.STATE_LIVE) return@post
+            if (!morphExpanded) setMorphExpanded(true)
+        }
     }
 
     fun setMorphExpanded(expanded: Boolean) {

@@ -102,6 +102,12 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
      */
     private var albumAccent: Int? = null
 
+    /**
+     * 实时通知（STATE_LIVE）的业务强调色：导航蓝 / 打车绿 / 外卖橙。
+     * 岛在承载实时通知时背景跟它走，而不是上一次播放的封面色。
+     */
+    private var liveAccent: Int? = null
+
     /** 无背景的纯图标按钮（供小岛的上一首/下一首使用） */
     private fun wireFlatIcon(btn: ImageButton, glyph: Int, id: Int) {
         btn.id = id
@@ -125,7 +131,10 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
     private fun applyIslandBackground() {
         // ⚠ 背景**不能**直接用强调色：那样播放键的实心圆会和背景同色而"消失"
         // （真机截图确认）。背景走降饱和压暗的"面色"，按钮保留鲜艳强调色，层次才分得开。
-        val accent = albumAccent
+        //
+        // 实时通知（STATE_LIVE）例外地要覆盖专辑取色：导航在放着音乐的时候上岛，
+        // 背景还留着上一首封面的酒红色 —— 和「58米后左转」完全无关。
+        val accent = if (state == STATE_LIVE) liveAccent else albumAccent
         val c = if (accent != null) {
             AlbumColor.surface(accent)
         } else {
@@ -861,6 +870,8 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
                 expandedContent.visibility = GONE
                 bars.visibility = GONE
                 compactCover.visibility = GONE
+                // 进入 LIVE 时重算底色：取色来源从"专辑封面"换成"业务强调色"
+                applyIslandBackground()
             }
 
             else -> {
@@ -932,6 +943,11 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
         liveIconBg.setColor((accent and 0x00FFFFFF) or 0x4D000000)
         liveIcon.setImageDrawable(icon)
         liveIcon.visibility = if (icon == null) GONE else VISIBLE
+        // 背景跟着业务色走（导航蓝 / 打车绿 / 外卖橙），不再沿用上一首封面的取色
+        if (liveAccent != accent) {
+            liveAccent = accent
+            applyIslandBackground()
+        }
     }
 
     fun setExpanded(value: Boolean) {

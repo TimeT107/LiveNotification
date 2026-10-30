@@ -83,6 +83,10 @@ class ChipReplaceHook(
     @Volatile
     private var moduleContext: Context? = null
 
+    /** 上次同步到卡片的 core 文本（只用于日志节流，避免每 2 秒刷一行） */
+    @Volatile
+    private var lastRefreshCore: String? = null
+
     fun install() {
         ChipLog.mark(
             "${HookIds.tag(HookIds.CHIP_VIEW_CONTENT_REPLACE)} 开始安装 chip 替换 hook（方案A 全量版）"
@@ -90,8 +94,9 @@ class ChipReplaceHook(
 
         val ctxOk = hookContext()
         val replaceOk = hookContentSetters()
+        val refreshOk = hookContentRefresh()
 
-        ChipLog.mark("chip 替换 hook 汇总：context=$ctxOk replace=$replaceOk")
+        ChipLog.mark("chip 替换 hook 汇总：context=$ctxOk replace=$replaceOk refresh=$refreshOk")
     }
 
     // ------------------------------------------------------------------ Context
@@ -175,6 +180,92 @@ class ChipReplaceHook(
     }.getOrElse {
         ChipLog.e("挂 content setter 替换失败（${it.message}）", it)
         false
+    }
+
+    // ------------------------------------------------------------------ 内容刷新
+
+    /**
+     * 修「卡片内容永远停在被替换那一刻」（2026-10-30 用户反馈）。
+     *
+     * 用户原话："我们软件首页导航卡片读取的数据是正确的，但是通知栏里的不对"
+     * —— 实测：卡上写着「61米后直行」，同一时刻岛上已经是「111米后直行」。
+     *
+     * 原因：系统更新一条已存在的通知时，如果新旧 RemoteViews 的包名和
+     * layoutId 相同（`NotificationRowContentBinderImpl.canReapplyRemoteView`
+     * 返回 true），它不会重建 child，而是直接 `RemoteViews#reapply` 到
+     * **已有的视图**上。可那个视图早被我们换成了自绘卡 —— reapply 在里面
+     * 找不到任何系统 id，等于什么也没写进去。于是卡只在
+     * setContractedChild/setExpandedChild 被调用的那一次是正确的。
+     *
+     * 挂 `applyRemoteView`（每个 RemoteView 的落地入口，带 entry/row）的
+     * after：命中自家通知就把最新 extras 重新绑一遍。只改文本不重建视图，
+     * 所以不会闪、也不会打断展开动画。
+     */
+    private fun hookContentRefresh(): Boolean = runCatching {
+        val companion = XposedHelpers.findClass(
+            "com.android.systemui.statusbar.notification.row." +
+                "NotificationRowContentBinderImpl\$Companion",
+            classLoader
+        )
+        XposedBridge.hookAllMethods(
+            companion,
+            "applyRemoteView",
+            object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    runCatching {
+                        // 形参：0..5 执行器/布尔/进度, 6 cache, 7 entry, 8 row, ...
+                        val row = param.args.getOrNull(8) as? View ?: return@runCatching
+                        refreshRow(row)
+                    }.onFailure { ChipLog.e("applyRemoteView 刷新异常", it) }
+                }
+            }
+        )
+        ChipLog.i("已挂 NotificationRowContentBinderImpl\$Companion.applyRemoteView（卡片内容刷新）")
+        true
+    }.getOrElse {
+        ChipLog.e("挂 applyRemoteView 失败（卡片内容刷新）", it)
+        false
+    }
+
+    /**
+     * 用最新 extras 重新绑定已替换的自绘卡。
+     *
+     * 只处理我们自己的、且非豁免（非音乐）的 promoted 通知 —— 音乐卡走的是
+     * CardRestyle 就地改造系统模板那条路，不能被这里覆盖。
+     */
+    fun refreshRow(row: View) {        if (!isReplaceEnabled()) return
+        val sbn = runCatching {
+            val adapter = XposedHelpers.getObjectField(row, "mEntryAdapter")
+            XposedHelpers.callMethod(adapter, "getSbn") as? StatusBarNotification
+        }.getOrNull() ?: return
+        if (sbn.packageName != MODULE_PKG) return
+        if (ChipCardExtras.isExempt(sbn.notification.extras)) return
+
+        val mCtx = ensureModuleContext(row.context) ?: return
+        val contentView = runCatching {
+            XposedHelpers.callMethod(row, "getContentView")
+        }.getOrNull() as? ViewGroup ?: return
+
+        val extras = sbn.notification.extras
+        val spec = ChipCardExtras.read(extras) ?: fallbackSpec(sbn, extras)
+        val dark = isDark(mCtx)
+        val badge = runCatching { sbn.notification.smallIcon }.getOrNull()
+
+        if (lastRefreshCore != spec.core) {
+            lastRefreshCore = spec.core
+            ChipLog.mark("卡片内容同步 id=${sbn.id} core=\"${spec.core}\" time=\"${spec.time}\"")
+        }
+
+        for ((field, expanded) in listOf("mContractedChild" to false, "mExpandedChild" to true)) {
+            val child = runCatching {
+                XposedHelpers.getObjectField(contentView, field) as? ViewGroup
+            }.getOrNull() ?: continue
+            if (child.tag != TAG_MARK) continue
+            runCatching {
+                if (expanded) bindExpanded(child, spec, dark, mCtx, badge)
+                else bindCollapsed(child, spec, dark, mCtx, badge)
+            }.onFailure { ChipLog.e("refreshRow 刷新失败（$field）", it) }
+        }
     }
 
     // ------------------------------------------------------------------ 开关
