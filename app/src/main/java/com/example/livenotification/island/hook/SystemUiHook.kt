@@ -613,12 +613,21 @@ class SystemUiHook(
             recordHook("ExpandableNotificationRow.initialize(自家音乐卡隐藏)", true)
             log.i("已挂 ExpandableNotificationRow.initialize（SHADE.ROW.HIDE v2）")
 
-            // ============ 展开动作 → 交给锁屏岛 ============
+            // ============ 展开/收起瞬间重评（v9.38 最终方案）============
             //
-            // 行被 GONE 之后，"点 chip 展开"依然会走 setUserExpanded(true)，
-            // 但展开出来的就是那张被藏起来的卡（一片空白）。用户既要"通知栏
-            // 里不出现"，又要"点开能看到内容"，两个诉求在系统通知栏里没法共存，
-            // 只能换承载者：点开的瞬间把锁屏岛展开成中岛，内容是同一份。
+            // 症状（用户 v9.37 反馈）：chip 上没有音乐信息、点 chip 什么都不展开。
+            //
+            // 根因：v9.35 把"点 chip 展开"改成了交给锁屏岛（expandFromChipClick），
+            // 但 chip 点击只发生在**解锁状态**，那时岛是 GONE 的 —— 承接不可能生效；
+            // 同时行被一律 GONE，系统自己的展开也渲染出空白。两头落空。
+            //
+            // 最终方案：**只认"用户点击展开"（setUserExpanded(true)）放行**。
+            //   · 下拉通知栏的列表态：userExpanded=false → 恒 GONE（用户要求 ✓）
+            //   · 点 chip 展开：setUserExpanded(true) → 放行显示卡（v9.34 已验证可行 ✓）
+            //   · 收起：setUserExpanded(false) → 立即重新 GONE
+            // 区别于 v9.34 的 isExpanded() 放行 —— 那个把 childrenExpanded（下拉
+            // shade 时系统会对行设 true）也算进去，导致列表里泄出卡片。
+            // setChildrenExpanded 的 hook 只保留重评，不触发放行。
             for (name in listOf("setUserExpanded", "setChildrenExpanded")) {
                 runCatching {
                     XposedBridge.hookAllMethods(
@@ -628,21 +637,24 @@ class SystemUiHook(
                                 runCatching {
                                     val row = param.thisObject as? android.view.View
                                         ?: return@runCatching
-                                    evaluateShadeRowHide(row)
-                                    val expanded = param.args.getOrNull(0) as? Boolean ?: false
-                                    if (expanded && name == "setUserExpanded" &&
-                                        isOwnMusicRow(row)
-                                    ) {
-                                        log.mark("chip 展开：通知栏保持隐藏，改由锁屏岛承载")
-                                        controller?.expandFromChipClick()
+                                    val value = param.args.getOrNull(0) as? Boolean ?: false
+                                    val own = isOwnMusicRow(row)
+                                    // 诊断：确认"点 chip"到底走不走这两个 setter
+                                    //（v9.38 结论待验证：A17 chip 点击可能不设 mUserExpanded）
+                                    if (own || value) {
+                                        log.i(
+                                            "SHADE.ROW.HIDE 诊断：$name($value) ownMusic=$own " +
+                                                "vis=${row.visibility}"
+                                        )
                                     }
+                                    evaluateShadeRowHide(row)
                                 }
                             }
                         }
                     )
                 }
             }
-            log.i("已挂 ExpandableNotificationRow.setUserExpanded/setChildrenExpanded（展开交给岛）")
+            log.i("已挂 ExpandableNotificationRow.setUserExpanded/setChildrenExpanded（点击展开放行+诊断）")
         } catch (t: Throwable) {
             recordHook(
                 "ExpandableNotificationRow.initialize(自家音乐卡隐藏)",
@@ -721,17 +733,29 @@ class SystemUiHook(
             log.mark("SHADE.ROW.HIDE：读到自家行（id=${sbn.id}），开始隐藏通知栏卡片")
         }
 
-        // ============ 一律隐藏（2026-10-30 用户第二次反馈）============
+        // ============ 列表态隐藏，点击展开放行（v9.38 最终方案）============
         //
-        // 上一版按 isExpanded 放行，理由是"点 chip 展开的正是这一行，藏了就空白"。
-        // 用户回复：「展开正常了，但是我不需要它在通知栏里出现」——
-        // 也就是说展开时看到的内容他已经认可，但那是以"通知栏里多出一张卡"
-        // 为代价的，他不接受。
+        // 用户诉求的完整形态（三轮反馈后收敛）：
+        //   1. 下拉通知栏的列表里不要出现这张卡 —— userExpanded=false 时 GONE；
+        //   2. 点状态栏 chip 要能看到内容 —— setUserExpanded(true) 后 VISIBLE；
+        //   3. 收起后列表里仍然干净 —— setUserExpanded(false) 时重评回 GONE
+        //      （见 hookShadeRowHider 里挂的重评 hook）。
         //
-        // 所以这里回到严格隐藏，并把"点 chip 想看内容"的需求交给岛：
-        // setUserExpanded(true) 时让锁屏岛直接展开中岛（见 hookShadeRowHider），
-        // 内容一样能看，通知栏里干干净净。
-        if (com.example.livenotification.ShadeHideSettings.readEnabledForHook()) {
+        // 为什么不能只看 isExpanded()（v9.34 的方案）：下拉 shade 时系统会对
+        // 全部行走 setChildrenExpanded(true)，isExpanded() 返回 true → 列表里
+        // 泄出卡片 —— 正是用户第二次反馈"不需要它在通知栏里出现"的原因。
+        // mUserExpanded 只在**用户点击**（点 chip / 点行）时置 true。
+        val userExpanded = runCatching {
+            XposedHelpers.getBooleanField(view, "mUserExpanded")
+        }.getOrDefault(false)
+
+        val hide = com.example.livenotification.ShadeHideSettings.readEnabledForHook() &&
+            !userExpanded
+        log.i(
+            "SHADE.ROW.HIDE 决策：id=${sbn.id} userExpanded=$userExpanded " +
+                "vis=${view.visibility} -> ${if (hide) "GONE" else "VISIBLE"}"
+        )
+        if (hide) {
             runCatching {
                 XposedHelpers.setAdditionalInstanceField(view, "lnHideShadeRow", true)
             }
