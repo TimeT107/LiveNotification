@@ -733,28 +733,29 @@ class SystemUiHook(
             log.mark("SHADE.ROW.HIDE：读到自家行（id=${sbn.id}），开始隐藏通知栏卡片")
         }
 
-        // ============ 列表态隐藏，点击展开放行（v9.38 最终方案）============
+        // ============ 宿主分流（v9.40 最终方案）============
         //
-        // 用户诉求的完整形态（三轮反馈后收敛）：
-        //   1. 下拉通知栏的列表里不要出现这张卡 —— userExpanded=false 时 GONE；
-        //   2. 点状态栏 chip 要能看到内容 —— setUserExpanded(true) 后 VISIBLE；
-        //   3. 收起后列表里仍然干净 —— setUserExpanded(false) 时重评回 GONE
-        //      （见 hookShadeRowHider 里挂的重评 hook）。
+        // 三轮真机实测收敛出的事实：
+        //   · 行 VISIBLE → chip 有歌名、点 chip 有内容，但通知列表泄出卡片；
+        //   · 行 GONE   → 列表干净，但 chip 跟着瞎掉（v9.37 真机）；
+        //   · 点 chip 根本不走 setUserExpanded/setChildrenExpanded
+        //     （v9.39 诊断版实测：点击窗口内两条 setter 零调用）。
+        // 也就是说行和 chip 共享同一份视图状态，全局 GONE/VISIBLE 必然顾此失彼。
         //
-        // 为什么不能只看 isExpanded()（v9.34 的方案）：下拉 shade 时系统会对
-        // 全部行走 setChildrenExpanded(true)，isExpanded() 返回 true → 列表里
-        // 泄出卡片 —— 正是用户第二次反馈"不需要它在通知栏里出现"的原因。
-        // mUserExpanded 只在**用户点击**（点 chip / 点行）时置 true。
-        val userExpanded = runCatching {
-            XposedHelpers.getBooleanField(view, "mUserExpanded")
-        }.getOrDefault(false)
-
+        // 解法：按**当前宿主**分流 ——
+        //   · 行挂在通知列表（NotificationStackScrollLayout）里 → GONE（列表干净）；
+        //   · 行挂在其它宿主（chip / 展开承载）或已脱离列表 → VISIBLE（chip 正常）。
+        // VisGuard（setVisibility 兜底）里已有同样的 inStack 判别，两处口径一致。
+        val inShadeList = view.isDescendantOfShadeList()
         val hide = com.example.livenotification.ShadeHideSettings.readEnabledForHook() &&
-            !userExpanded
-        log.i(
-            "SHADE.ROW.HIDE 决策：id=${sbn.id} userExpanded=$userExpanded " +
-                "vis=${view.visibility} -> ${if (hide) "GONE" else "VISIBLE"}"
-        )
+            inShadeList
+        if (!shadeRowHostLogged) {
+            shadeRowHostLogged = true
+            log.i(
+                "SHADE.ROW.HIDE 宿主判定：id=${sbn.id} inShadeList=$inShadeList " +
+                    "parent=${view.parent?.javaClass?.name}"
+            )
+        }
         if (hide) {
             runCatching {
                 XposedHelpers.setAdditionalInstanceField(view, "lnHideShadeRow", true)
@@ -770,6 +771,22 @@ class SystemUiHook(
                 view.visibility = android.view.View.VISIBLE
             }
         }
+    }
+
+    /** 宿主判定只打一次，避免 rebind 刷屏 */
+    @Volatile
+    private var shadeRowHostLogged = false
+
+    /** 沿父链找 NotificationStackScrollLayout（通知列表宿主） */
+    private fun android.view.View.isDescendantOfShadeList(): Boolean {
+        var p = parent
+        var depth = 0
+        while (p != null && depth < 12) {
+            if (p.javaClass.name.contains("NotificationStackScrollLayout")) return true
+            p = (p as? android.view.View)?.parent
+            depth++
+        }
+        return false
     }
 
     /**
