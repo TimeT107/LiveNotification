@@ -27,6 +27,20 @@
 | 4 | 岛的设置页**不再用** `island/SettingsActivity.kt`（已删除） | 改为宿主 Compose 页 `IslandSettingsScreen.kt`，清单里**没有** SettingsActivity；同步时**不要**把 `SettingsActivity.kt` 复制回来 |
 | 5 | 岛的资源独立成文件：`res/values/island_strings.xml` / `island_themes.xml` / `island_arrays.xml`；`app_name` → `island_app_name` | 不覆盖宿主同名资源；岛的 `ic_launcher*/mipmap/colors.xml` 丢弃 |
 | 6 | 设置入口：主页最下方卡片 → `MainNavigation` 整页覆盖 `IslandSettingsScreen` | 与主软件同一套 Material3 设计语言 / dynamic color |
+| 7 | `island/hook/HookEntry.kt` 里多了一段「安装锁屏小组件」的 try/catch | 小组件代码在**独立子包** `com.example.livenotification.lockwidgets`（不在 `island/` 下，同步不会覆盖）。同步 HookEntry 时必须把这段补回去，否则小组件不进 SystemUI。改造时间 2026-10-25 |
+
+## 锁屏小组件（lockwidgets 子包）
+
+> 2026-10-25 新增。**不属于锁屏岛上游**，是本项目自己的功能，同步岛时不要动它。
+
+| 项 | 值 |
+|---|---|
+| 代码位置 | `app/src/main/java/com/example/livenotification/lockwidgets/` |
+| 入口 | `island/hook/HookEntry.kt` → `LockWidgetsHook(classLoader, processName).install()` |
+| 日志 | `/data/user_de/0/com.android.systemui/files/lockwidgets/lockwidgets.log`（logcat tag `LockWidgets`） |
+| 注入 | 全局 `View.onAttachedToWindow` + `id == keyguard_root_view`(0x7f0a0460)，视图挂在 `NotificationShadeWindowView` 上、插在 `KeyguardRootView` **之后**（所以通知/密码键盘仍在其上） |
+| 与岛的关系 | 完全独立：自己的 hook、自己的日志、自己的视图；只共享同一个 APK 与同一个 SystemUI 进程 |
+
 
 ## 重新同步的步骤
 

@@ -666,6 +666,39 @@ class NotifyListenerService : NotificationListenerService() {
             else m.sender + "：" + m.text
         }
 
+    /**
+     * 给气泡面板带上**结构化**消息。
+     *
+     * 面板（BubbleActivity）要按条渲染气泡、群聊显示发送者、右下角显示时间，
+     * 靠一段拼好的纯文本做不到 —— 所以额外带一份 `sender\0正文\0时间` 的列表。
+     * 纯文本仍然保留（EXTRA_TEXT）：旧通路 / 系统缓存的旧 Intent 还能正常显示。
+     */
+    private fun putBubbleContentExtras(intent: Intent, conv: Conversation, meName: String = "") {
+        intent.putExtra(BubbleActivity.EXTRA_TEXT, renderMessages(conv))
+        intent.putExtra(BubbleActivity.EXTRA_IS_GROUP, conv.isGroup)
+        intent.putExtra(BubbleActivity.EXTRA_APP_LABEL, appLabelOf(conv.pkg))
+        // 告诉面板"哪条是我发的"，让它靠右显示 —— 没有这个就只能全挤在左边
+        if (meName.isNotEmpty()) intent.putExtra(BubbleActivity.EXTRA_ME_NAME, meName)
+        val lines = ArrayList<String>(conv.messages.size)
+        for (m in conv.messages) {
+            lines.add((m.sender ?: "") + "\u0000" + m.text + "\u0000" + m.timestamp)
+        }
+        intent.putStringArrayListExtra(BubbleActivity.EXTRA_MESSAGES, lines)
+    }
+
+    /** 包名 → 应用名（"微信"/"QQ"），取不到就返回空串（面板会隐藏副标题） */
+    private fun appLabelOf(pkg: String): String = runCatching {
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getApplicationInfo(
+                pkg, PackageManager.ApplicationInfoFlags.of(0L)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getApplicationInfo(pkg, 0)
+        }
+        packageManager.getApplicationLabel(info).toString()
+    }.getOrDefault("")
+
     private fun showBubble(conv: Conversation, avatar: Bitmap?, meName: String): Boolean {
         // 三种情况会把通知行抑制掉（只留气泡）：
         //   1. 用户关掉了横幅（安静模式）
@@ -696,7 +729,12 @@ class NotifyListenerService : NotificationListenerService() {
         //   关闭 = 我们自己的消息面板（历史 + 回复 + 打开应用）。
         // 横屏显示 + 竖屏应用时，气泡窗口会被拉成宽扁、把应用的布局横向撑开（错位），
         // 这种情况改用我们自己的面板 —— 面板是简单纵向布局，任何比例都不变形。
-        var useSourceApp = BubbleSettings.expandSourceApp(this) && bubblesOk
+        //
+        // 「按应用」这一层是为了 QQ：它是 nonResizable 的 Activity，塞进气泡会被系统
+        // 按全屏处理，展开是黑底/空白（真机现象）。与其去改全局的 force_resizable_activities
+        // （会把整机多窗口行为一起改掉），不如让 QQ 走我们自己的会话面板 —— 能看历史、
+        // 能直接回复，和别的应用看到的东西一致。用户可以在设置页逐个应用改回来。
+        var useSourceApp = BubbleSettings.useSourceUi(this, conv.pkg) && bubblesOk
         var sourceLaunch = if (useSourceApp) {
             packageManager.getLaunchIntentForPackage(conv.pkg)
         } else {
@@ -713,10 +751,10 @@ class NotifyListenerService : NotificationListenerService() {
             Log.i(
                 TAG,
                 "气泡内容判定 pkg=" + conv.pkg +
+                    " 用原应用界面=" + useSourceApp +
                     " 横屏显示=" + BubbleGeometry.isDisplayLandscape(this) +
                     " 横屏应用=" + BubbleGeometry.isLandscapeApp(this, conv.pkg) +
-                    " resize兼容=" + resizeOk +
-                    " → 用原应用界面=" + resizeOk
+                    " resize兼容=" + resizeOk
             )
             if (!resizeOk) useSourceApp = false
         }
@@ -724,8 +762,8 @@ class NotifyListenerService : NotificationListenerService() {
         val bubbleIntent = (sourceLaunch ?: Intent(this, BubbleActivity::class.java)).apply {
             putExtra(BubbleActivity.EXTRA_PACKAGE_NAME, conv.pkg)
             putExtra(BubbleActivity.EXTRA_TITLE, conv.title)
-            putExtra(BubbleActivity.EXTRA_TEXT, renderMessages(conv))
             putExtra(BubbleActivity.EXTRA_SHORTCUT_ID, conv.shortcutId)
+            putBubbleContentExtras(this, conv, meName)
             conv.replyAction?.let { action ->
                 putExtra(BubbleActivity.EXTRA_REPLY_PENDING_INTENT, action.actionIntent)
                 putExtra(
@@ -807,16 +845,16 @@ class NotifyListenerService : NotificationListenerService() {
 
         // 系统不会因为通知更新去重建已经展开的 Activity，所以主动广播一次：
         // 用户正开着这个气泡时，新消息要能当场看到。
-        broadcastBubbleUpdate(conv)
+        broadcastBubbleUpdate(conv, meName)
         return posted
     }
 
-    private fun broadcastBubbleUpdate(conv: Conversation) {
+    private fun broadcastBubbleUpdate(conv: Conversation, meName: String = "") {
         val intent = Intent(BubbleActivity.ACTION_BUBBLE_UPDATED).apply {
             setPackage(packageName)
             putExtra(BubbleActivity.EXTRA_SHORTCUT_ID, conv.shortcutId)
             putExtra(BubbleActivity.EXTRA_TITLE, conv.title)
-            putExtra(BubbleActivity.EXTRA_TEXT, renderMessages(conv))
+            putBubbleContentExtras(this, conv, meName)
             conv.replyAction?.let { action ->
                 putExtra(BubbleActivity.EXTRA_REPLY_PENDING_INTENT, action.actionIntent)
                 putExtra(

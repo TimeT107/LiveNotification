@@ -4,7 +4,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -36,6 +39,40 @@ class LiveService : Service() {
     private var lastMusicWidgetHash: Int = 0
     private var lastTripWidgetHash: Int = 0
 
+    // ------------------------------------------------------------------
+    // 息屏时撤掉音乐通知（2026-10-30 用户反馈）
+    //
+    // 我们发的音乐通知是 **promoted ongoing**（为了让系统给一个锁屏 chip）。
+    // 真机对比实验（停掉本应用后 AOD 立刻干净、重启后媒体卡又出现）证明：
+    // 这条通知会被系统的 AOD 当成媒体卡片画出来 —— 于是用户看到的
+    // "息屏 AOD 显示系统自带媒体控件"其实是我们自己的通知。
+    //
+    // 处理：息屏（SCREEN_OFF）撤掉它，亮屏（SCREEN_ON）由每秒的刷新循环自动重建。
+    // 息屏时用户本来就看不到锁屏 chip，所以撤掉不损失任何信息；
+    // 也不需要在 SystemUI 里跟系统的媒体渲染逻辑较劲。
+    // ------------------------------------------------------------------
+
+    @Volatile
+    private var screenOff = false
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenOff = true
+                    if (this@LiveService::musicManager.isInitialized) {
+                        runCatching { musicManager.stop() }
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    // 不在这里重发：音乐循环每秒都会 show 一次，
+                    // 这里只把闸门放开，避免两处同时发通知打架。
+                    screenOff = false
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
 
@@ -59,6 +96,20 @@ class LiveService : Service() {
 
         musicManager = MusicNotificationManager(this)
         musicManager.createChannel()
+
+        // 息屏撤通知 / 亮屏放行（见 screenReceiver 的说明）
+        runCatching {
+            registerReceiver(
+                screenReceiver,
+                IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                    addAction(Intent.ACTION_SCREEN_ON)
+                }
+            )
+        }
+
+        // ★ 板块H：导航·打车·外卖实时通知渠道（重要性走优先级设置）
+        NavigationLiveManager.createChannel(this)
 
         verificationManager = VerificationNotificationManager(this)
         verificationManager.createChannel()
@@ -140,7 +191,8 @@ class LiveService : Service() {
         // ============ 音乐通知：每秒刷新 ============
         scope.launch {
             while (isActive) {
-                MusicStore.get()?.let { music ->
+                // screenOff 期间不发：那时候通知会被系统画到 AOD 上（媒体卡片）
+                MusicStore.get()?.takeIf { !screenOff }?.let { music ->
                     try {
                         musicManager.show(music)
                     } catch (e: Exception) {
@@ -188,10 +240,11 @@ class LiveService : Service() {
 
         // ============ 2. 音乐 ============
         val music = MusicStore.get()
-        if (music != null) {
-            musicManager.show(music)
-        } else {
-            musicManager.stop()
+        when {
+            // 息屏时一律不重发：否则通知会被系统画到 AOD 上（媒体卡片）
+            screenOff -> Unit
+            music != null -> musicManager.show(music)
+            else -> musicManager.stop()
         }
 
         // ============ 3. 航班 ============
@@ -334,6 +387,7 @@ class LiveService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(screenReceiver) }
         EarbudsPopupController.uninstall(this)
         expressListener?.let { ExpressStore.removeListener(it) }
         musicListener?.let { MusicStore.removeListener(it) }

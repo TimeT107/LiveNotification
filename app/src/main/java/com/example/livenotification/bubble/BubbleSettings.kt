@@ -22,12 +22,25 @@ object BubbleSettings {
     private const val KEY_EXPAND_SOURCE_APP = "expand_source_app"
     private const val KEY_KEEP_ALIVE = "keep_alive"
     private const val KEY_WHITELIST = "whitelist"
+    private const val KEY_PANEL_APPS = "panel_apps"
 
     private const val QQ_PACKAGE = "com.tencent.mobileqq"
     private const val WX_PACKAGE = "com.tencent.mm"
 
     /** 默认接管这两个，装完即用 */
     val DEFAULT_WHITELIST = setOf(WX_PACKAGE, QQ_PACKAGE)
+
+    /**
+     * 默认"不展开到原应用"的包名 —— 也就是说这些应用的气泡展开后显示我们自己的消息面板。
+     *
+     * 为什么 QQ 单独列出来：QQ 的 Activity 在清单里是 nonResizable，塞进气泡窗口后
+     * 系统按全屏处理，结果**展开是一片黑底/空白**（真机现象，用户反馈的原话）。
+     * 放开 resize 的全局开关能缓解，但那会把整台设备的多窗口行为都改掉，副作用太大。
+     * 我们的面板本来就是会话界面（能看历史、能直接回复），对 QQ 来说体验反而更好，
+     * 而且和"其他应用"看到的东西一致 —— 所以默认让它走面板。
+     * 用户如果更想要 QQ 自己的界面，可以在设置页逐个应用改回来。
+     */
+    val DEFAULT_PANEL_APPS = setOf(QQ_PACKAGE)
 
     const val DEFAULT_AUTO_EXPAND = false
     const val DEFAULT_HEADS_UP = true
@@ -95,6 +108,34 @@ object BubbleSettings {
 
     fun isWhitelisted(context: Context, packageName: String): Boolean =
         whitelist(context).contains(packageName)
+
+    // ------------------------------------------------------------------
+    // 展开方式（按应用）
+    // ------------------------------------------------------------------
+
+    /** 这些应用的气泡展开时用我们自己的消息面板，而不是原应用界面 */
+    fun panelApps(context: Context): Set<String> {
+        val saved = prefs(context).getStringSet(KEY_PANEL_APPS, null) ?: return DEFAULT_PANEL_APPS
+        return HashSet(saved)
+    }
+
+    fun setPanelApps(context: Context, packages: Set<String>) {
+        prefs(context).edit { putStringSet(KEY_PANEL_APPS, HashSet(packages)) }
+    }
+
+    /** 单个应用的展开方式；useSource=true 表示用原应用界面 */
+    fun setUseSourceUi(context: Context, packageName: String, useSource: Boolean) {
+        val next = panelApps(context).toMutableSet()
+        if (useSource) next.remove(packageName) else next.add(packageName)
+        setPanelApps(context, next)
+    }
+
+    /**
+     * 这个应用的气泡要不要展开成"原应用自己的界面"。
+     * 总开关关掉 → 全部走我们面板；总开关开着 → 再看它在不在 [panelApps] 里。
+     */
+    fun useSourceUi(context: Context, packageName: String): Boolean =
+        expandSourceApp(context) && !panelApps(context).contains(packageName)
 
     // ------------------------------------------------------------------
 

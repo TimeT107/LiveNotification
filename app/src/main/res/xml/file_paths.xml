@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 崩溃日志：Android/data/<pkg>/files/crash/ -->
+    <external-files-path name="crash" path="crash/" />
+    <files-path name="files" path="." />
+</paths>

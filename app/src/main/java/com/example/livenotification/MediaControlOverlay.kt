@@ -226,6 +226,10 @@ private fun MediaControlContent(
         mutableStateOf(MusicChipPreference.isEnabled(context))
     }
 
+    var hideShadeCard by remember {
+        mutableStateOf(ShadeHideSettings.readEnabled(context))
+    }
+
     var hotZoneEnabled by remember {
         mutableStateOf(HotZonePreference.isEnabled(context))
     }
@@ -692,6 +696,42 @@ private fun MediaControlContent(
                                 MusicStore.get()?.let { musicManager.show(it) }
                             } else {
                                 musicManager.stop()
+                            }
+                        }
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                // 隐藏通知栏音乐卡片开关（锁屏 chip 不受影响，SHADE.ROW.HIDE）
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "隐藏通知栏音乐卡片",
+                            color = Color.White.copy(alpha = if (isClosing) 0.4f else 1f),
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "通知栏不显示我们软件的音乐通知，锁屏 chip 保持不变",
+                            color = Color.White.copy(alpha = if (isClosing) 0.25f else 0.5f),
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    Switch(
+                        checked = hideShadeCard,
+                        enabled = !isClosing,
+                        onCheckedChange = { enabled ->
+                            hideShadeCard = enabled
+                            ShadeHideSettings.writeEnabled(context, enabled)
+                            // 重新发一次通知，让 hook 立刻按新开关处理当前行
+                            if (MusicChipPreference.isEnabled(context)) {
+                                MusicStore.get()?.let { musicManager.show(it) }
                             }
                         }
                     )

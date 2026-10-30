@@ -142,6 +142,25 @@ class FlashlightNotificationManager(
             builder.setStyle(buildProgressStyle(data))
             builder.setRequestPromotedOngoing(true)
             builder.setShortCriticalText("手电筒")
+
+            // ============ 展开态三段式 ============
+            // 手电筒是「一个数字 + 一条进度」：核心区放亮度百分比，底部走进度条。
+            val percent = if (data.maxLevel > 0) {
+                (data.currentLevel * 100 / data.maxLevel).coerceIn(0, 100)
+            } else 100
+            ChipCardExtras.attach(
+                builder,
+                ChipCardSpec(
+                    lead = "手电筒",
+                    leadSub = if (data.supportsBrightness) "亮度 ${data.currentLevel}/${data.maxLevel}" else "已开启",
+                    core = if (data.supportsBrightness) "$percent%" else "已开启",
+                    footLeft = if (data.supportsBrightness) "亮度 ${data.currentLevel}/${data.maxLevel}" else "",
+                    progress = if (data.supportsBrightness) percent else -1,
+                    accent = ChipCard.FLASHLIGHT,
+                    center = ChipCenterStyle.GRAPHIC,
+                    trailing = if (data.supportsBrightness) ChipTrailingStyle.PROGRESS else ChipTrailingStyle.NONE,
+                )
+            )
         }
 
         manager.notify(NOTIFICATION_ID, builder.build())

@@ -29,6 +29,9 @@ object ConfigSnapshot {
 
     /** 快照里的键（与 IslandConfig 的 prefs key 保持一致，便于互转） */
     const val KEY_ENABLED = IslandConfig.KEY_ENABLED
+    const val KEY_POSITION_MODE = IslandConfig.KEY_POSITION_MODE
+    const val KEY_BOTTOM_WIDTH_PERCENT = IslandConfig.KEY_BOTTOM_WIDTH_PERCENT
+    const val KEY_BOTTOM_CENTER_DP = IslandConfig.KEY_BOTTOM_CENTER_DP
     const val KEY_VERTICAL_BIAS = IslandConfig.KEY_VERTICAL_BIAS
     const val KEY_WIDTH_PERCENT = IslandConfig.KEY_WIDTH_PERCENT
     const val KEY_MAX_WIDTH_DP = IslandConfig.KEY_MAX_WIDTH_DP
@@ -41,9 +44,24 @@ object ConfigSnapshot {
     const val KEY_DRAG_ENABLED = IslandConfig.KEY_DRAG_ENABLED
     const val KEY_MUSIC_STYLE = IslandConfig.KEY_MUSIC_STYLE
 
+    /** 锁屏岛承载实时通知的总开关 */
+    const val KEY_LIVE_ENABLED = IslandConfig.KEY_LIVE_ENABLED
+
+    /** 实时通知显示顺序（逗号分隔），由模块进程从用户设置抄进快照 */
+    const val KEY_LIVE_ORDER = IslandConfig.KEY_LIVE_ORDER
+
+    /** 状态芯片：文字字数上限 / 圆角 / 标题字号 / 底色暗度 */
+    const val KEY_CHIP_TEXT_MAX = IslandConfig.KEY_CHIP_TEXT_MAX
+    const val KEY_CHIP_CORNER_DP = IslandConfig.KEY_CHIP_CORNER_DP
+    const val KEY_CHIP_TITLE_SP = IslandConfig.KEY_CHIP_TITLE_SP
+    const val KEY_CHIP_DARK = IslandConfig.KEY_CHIP_DARK
+
     /** 需要跨进程同步的全部键 */
     val ALL_KEYS: List<String> = listOf(
         KEY_ENABLED,
+        KEY_POSITION_MODE,
+        KEY_BOTTOM_WIDTH_PERCENT,
+        KEY_BOTTOM_CENTER_DP,
         KEY_VERTICAL_BIAS,
         KEY_WIDTH_PERCENT,
         KEY_MAX_WIDTH_DP,
@@ -56,7 +74,15 @@ object ConfigSnapshot {
         KEY_DRAG_ENABLED,
         // 音乐锁屏样式。**必须登记在这里**，否则跨进程序列化时会被白名单丢掉 ——
         // 真机上就出现过"配置文件里有 music_lock_style=1 但模块读到 0"。
-        KEY_MUSIC_STYLE
+        KEY_MUSIC_STYLE,
+        // 实时通知联动（岛承载实时通知 + 用户排的显示顺序）
+        KEY_LIVE_ENABLED,
+        KEY_LIVE_ORDER,
+        // 状态芯片样式（文字字数 / 圆角 / 字号 / 暗度）
+        KEY_CHIP_TEXT_MAX,
+        KEY_CHIP_CORNER_DP,
+        KEY_CHIP_TITLE_SP,
+        KEY_CHIP_DARK
     )
 
     fun encode(values: Map<String, Any?>): String = buildString {
@@ -108,4 +134,7 @@ object ConfigSnapshot {
     }
 
     fun toInt(v: String?, def: Int): Int = v?.toIntOrNull() ?: def
+
+    /** 字符串键（实时通知顺序这类"表"型配置） */
+    fun toStr(v: String?, def: String = ""): String = v ?: def
 }

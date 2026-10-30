@@ -58,6 +58,9 @@ class NudgeReceiver : BroadcastReceiver() {
              */
             IslandConfig.ACTION_EMERGENCY_DISABLE -> {
                 ConfigStore.putBoolean(ctx, IslandConfig.KEY_ENABLED, false)
+                // 打标记：这是熔断自救，不是用户的意愿。
+                // 开机时据此决定要不要复位 —— 用户自己关的绝不碰。
+                ConfigStore.putBoolean(ctx, IslandConfig.KEY_BREAKER_OFF, true)
                 ConfigStore.putBoolean(ctx, IslandConfig.KEY_DEBUG_ALWAYS_SHOW, false)
             }
         }

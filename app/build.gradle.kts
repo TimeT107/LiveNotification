@@ -16,8 +16,8 @@ android {
         applicationId = "com.example.livenotification"
         minSdk = 35
         targetSdk = 36
-        versionCode = 19
-        versionName = "9.4"
+        versionCode = 48
+        versionName = "9.34"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -72,6 +72,9 @@ dependencies {
     // 中文文本识别（Bundled 版本，模型包含在 APK 中）
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     testImplementation(libs.junit)
+    // 单元测试里 org.json 默认是 android.jar 的空壳（调用即抛 Stub!），
+    // 显式引一份真实现，才能对课程表 JSON 导入做 JVM 测试
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)

@@ -23,8 +23,12 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Fastfood
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.LocalTaxi
+import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -57,11 +61,6 @@ fun HomeScreen(
     onLongPressTrip: () -> Unit,
     onLongPressFlight: () -> Unit,
     onLongPressExpress: () -> Unit,
-    onOpenBudsControl: () -> Unit = {},
-    // 打开锁屏岛设置（Compose 页面，风格与主软件完全一致）
-    onOpenIslandSettings: () -> Unit = {},
-    // 打开气泡通知设置（Compose 页面，风格与主软件完全一致）
-    onOpenBubbleSettings: () -> Unit = {}
 ) {
 
     val context = LocalContext.current
@@ -71,6 +70,8 @@ fun HomeScreen(
         mutableStateOf(MediaSessionStore.entries)
     }
     var fallbackMusic by remember {
+        // 冷启动先恢复持久化的「上次播放」，否则首页音乐卡片会因内存清空而消失
+        MusicStore.restoreLastPlayed(context)
         mutableStateOf(MusicStore.get() ?: MusicStore.getLastPlayed())
     }
     var position by remember { mutableLongStateOf(0L) }
@@ -80,6 +81,8 @@ fun HomeScreen(
     var tripFlightData by remember { mutableStateOf<LiveData?>(null) }
     var tripCompleted by remember { mutableStateOf(false) }
     var expressList by remember { mutableStateOf(ExpressStore.getAll()) }
+    // 板块H：导航/打车/外卖实时数据（来自通知监听 → NavigationStore）
+    var navList by remember { mutableStateOf(NavigationStore.all()) }
 
     val emptyText = remember {
         if ((0..1).random() == 0) "大功告成" else "全部完成"
@@ -144,6 +147,9 @@ fun HomeScreen(
             tripCompleted = train == null && CompletedTripStore.get() != null
 
             expressList = ExpressStore.getAll()
+
+            // 板块H：高德/滴滴/美团等导航·打车·外卖实时状态
+            navList = NavigationStore.all()
 
             delay(500L)
         }
@@ -289,93 +295,107 @@ fun HomeScreen(
 
         Spacer(Modifier.height(12.dp))
 
-        // ============ 耳机降噪控制入口 ============
-        BudsControlEntryCard(onClick = onOpenBudsControl)
-
-        // ============ 锁屏岛设置入口（合并自 LockScreenIsland 模块）============
-        Spacer(Modifier.height(16.dp))
-
-        ElevatedCard(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { onOpenIslandSettings() }
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Settings,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "锁屏岛",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "样式 / 位置与大小 / 调试日志",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Icon(
-                    imageVector = Icons.Filled.ChevronRight,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+        // ============ 导航/打车/外卖 实时卡片（高德等，板块H） ============
+        if (navList.isNotEmpty()) {
+            NavigationHomeCard(items = navList)
+            Spacer(Modifier.height(12.dp))
         }
 
-        // ============ 气泡通知入口（合并自 BubbleNotifyDemo）============
-        Spacer(Modifier.height(16.dp))
-
-        ElevatedCard(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { onOpenBubbleSettings() }
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Chat,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "气泡通知",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "微信 / QQ 消息接成原生气泡",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Icon(
-                    imageVector = Icons.Filled.ChevronRight,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
+        // ============ 系统功能入口已收拢到「管理」页（锁屏岛/气泡/锁屏小组件/优先级） ============
 
         Spacer(Modifier.height(24.dp))
     }
+}
+
+
+// ============================================================
+// 导航/打车/外卖 实时卡片（板块H：高德/滴滴/美团/饿了么等）
+// 数据源：通知监听识别目标应用通知 → NavigationStore（内存，最新一条/应用）
+// ============================================================
+@Composable
+private fun NavigationHomeCard(
+    items: List<NavigationNotificationHandler.NavigationData>
+) {
+    val timeFmt = remember { java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()) }
+
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Filled.Navigation,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.tertiary
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "实时出行",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            items.forEachIndexed { index, data ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = when (data.type) {
+                            NavigationNotificationHandler.TYPE_RIDE -> Icons.Filled.LocalTaxi
+                            NavigationNotificationHandler.TYPE_FOOD -> Icons.Filled.Fastfood
+                            else -> Icons.Filled.Navigation
+                        },
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "${data.appName} · ${navTypeLabel(data.type)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (data.title.isNotBlank()) {
+                            Text(
+                                text = data.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (data.text.isNotBlank()) {
+                            Text(
+                                text = data.text,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = timeFmt.format(java.util.Date(data.at)),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (index != items.lastIndex) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 10.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun navTypeLabel(type: Int): String = when (type) {
+    NavigationNotificationHandler.TYPE_RIDE -> "打车"
+    NavigationNotificationHandler.TYPE_FOOD -> "外卖"
+    else -> "导航"
 }
 
 

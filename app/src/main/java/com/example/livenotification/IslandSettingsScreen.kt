@@ -7,7 +7,9 @@ import android.content.IntentFilter
 import android.os.Build
 import android.os.Environment
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,13 +17,19 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -44,6 +52,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -51,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.livenotification.island.PreviewActivity
 import com.example.livenotification.island.config.ConfigSnapshot
+import com.example.livenotification.island.config.ConfigPush
 import com.example.livenotification.island.config.ConfigStore
 import com.example.livenotification.island.config.IslandConfig
 import com.example.livenotification.island.util.LayoutMath
@@ -116,6 +126,9 @@ fun IslandSettingsScreen(onBack: () -> Unit) {
     var dragEnabled by remember(revision) {
         mutableStateOf(host.bool(IslandConfig.KEY_DRAG_ENABLED, IslandConfig.DEF_DRAG_ENABLED))
     }
+    var liveOnIsland by remember(revision) {
+        mutableStateOf(host.bool(IslandConfig.KEY_LIVE_ENABLED, IslandConfig.DEF_LIVE_ENABLED))
+    }
     var widthPercent by remember(revision) {
         mutableIntStateOf(host.int(IslandConfig.KEY_WIDTH_PERCENT, IslandConfig.DEF_WIDTH_PERCENT))
     }
@@ -140,6 +153,30 @@ fun IslandSettingsScreen(onBack: () -> Unit) {
     }
     var musicStyle by remember(revision) {
         mutableIntStateOf(host.int(IslandConfig.KEY_MUSIC_STYLE, IslandConfig.DEF_MUSIC_STYLE))
+    }
+    var fpHide by remember(revision) {
+        mutableStateOf(FingerprintHideSettings.readEnabled(context))
+    }
+    var positionMode by remember(revision) {
+        mutableIntStateOf(host.int(IslandConfig.KEY_POSITION_MODE, IslandConfig.DEF_POSITION_MODE))
+    }
+    var bottomWidthPercent by remember(revision) {
+        mutableIntStateOf(
+            host.int(IslandConfig.KEY_BOTTOM_WIDTH_PERCENT, IslandConfig.DEF_BOTTOM_WIDTH_PERCENT)
+        )
+    }
+    // ---- 状态芯片（chip）样式 / 长度 ----
+    var chipTextMax by remember(revision) {
+        mutableIntStateOf(host.int(IslandConfig.KEY_CHIP_TEXT_MAX, IslandConfig.DEF_CHIP_TEXT_MAX))
+    }
+    var chipCornerDp by remember(revision) {
+        mutableIntStateOf(host.int(IslandConfig.KEY_CHIP_CORNER_DP, IslandConfig.DEF_CHIP_CORNER_DP))
+    }
+    var chipTitleSp by remember(revision) {
+        mutableIntStateOf(host.int(IslandConfig.KEY_CHIP_TITLE_SP, IslandConfig.DEF_CHIP_TITLE_SP))
+    }
+    var chipDark by remember(revision) {
+        mutableIntStateOf(host.int(IslandConfig.KEY_CHIP_DARK, IslandConfig.DEF_CHIP_DARK))
     }
 
     Scaffold(
@@ -167,7 +204,17 @@ fun IslandSettingsScreen(onBack: () -> Unit) {
         ) {
             Spacer(Modifier.height(4.dp))
 
-            // ---------------- 状态 ----------------
+            // ---------------- 状态总览（一眼看清"有没有在跑"）----------------
+            IslandHeroCard(
+                status = status,
+                enabled = enabled,
+                onRestart = { host.restartSystemUi() },
+                onPreview = {
+                    context.startActivity(Intent(context, PreviewActivity::class.java))
+                },
+            )
+
+            // ---------------- 技术信息 ----------------
             IslandSectionTitle(stringResource(R.string.section_debug))
             IslandCard {
                 IslandInfoRow(
@@ -225,7 +272,78 @@ fun IslandSettingsScreen(onBack: () -> Unit) {
                 ) {
                     enabled = it
                     host.setBool(IslandConfig.KEY_ENABLED, it)
+                    // 用户亲手动了总开关 → 熔断标记作废。
+                    // 否则"熔断关过 → 用户开 → 用户又主动关"之后，
+                    // 开机会被当成熔断关闭给硬拉起来（用户最反感的那件事）。
+                    host.setBool(IslandConfig.KEY_BREAKER_OFF, false)
                     host.notifySystemUi()
+                }
+
+                IslandDivider()
+
+                IslandToggleRow(
+                    title = "隐藏锁屏指纹图标",
+                    subtitle = "只隐藏图标显示，手指放到指纹区域照样能解锁。" +
+                        "切换后重启系统界面生效。",
+                    checked = fpHide,
+                ) {
+                    fpHide = it
+                    FingerprintHideSettings.writeEnabled(context, it)
+                }
+
+                IslandDivider()
+
+                // ---------------- 位置模式 ----------------
+                Text(
+                    text = "锁屏岛位置",
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = positionMode == IslandConfig.POSITION_TOP,
+                        onClick = {
+                            positionMode = IslandConfig.POSITION_TOP
+                            host.setInt(IslandConfig.KEY_POSITION_MODE, IslandConfig.POSITION_TOP)
+                            host.notifySystemUi()
+                        },
+                        label = { Text("经典位置") }
+                    )
+                    FilterChip(
+                        selected = positionMode == IslandConfig.POSITION_BOTTOM_CENTER,
+                        onClick = {
+                            positionMode = IslandConfig.POSITION_BOTTOM_CENTER
+                            host.setInt(
+                                IslandConfig.KEY_POSITION_MODE,
+                                IslandConfig.POSITION_BOTTOM_CENTER
+                            )
+                            host.notifySystemUi()
+                        },
+                        label = { Text("底部窄岛") }
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "「底部窄岛」= 岛变窄，放到锁屏底部手电筒/相机按钮中间的那一排。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (positionMode == IslandConfig.POSITION_BOTTOM_CENTER) {
+                    IslandDivider()
+                    IslandSliderRow(
+                        title = "窄岛宽度",
+                        value = bottomWidthPercent,
+                        min = 24,
+                        max = 64,
+                        unit = "%",
+                        subtitle = "占屏幕宽度的百分比（收起态窄岛；中岛展开后用经典宽度）",
+                    ) {
+                        bottomWidthPercent = it
+                        host.setInt(IslandConfig.KEY_BOTTOM_WIDTH_PERCENT, it)
+                        host.notifySystemUi()
+                    }
                 }
 
                 IslandDivider()
@@ -251,6 +369,18 @@ fun IslandSettingsScreen(onBack: () -> Unit) {
                 ) {
                     dragEnabled = it
                     host.setBool(IslandConfig.KEY_DRAG_ENABLED, it)
+                    host.notifySystemUi()
+                }
+
+                IslandDivider()
+
+                IslandToggleRow(
+                    title = stringResource(R.string.pref_live_on_island),
+                    subtitle = stringResource(R.string.pref_live_on_island_desc),
+                    checked = liveOnIsland,
+                ) {
+                    liveOnIsland = it
+                    host.setBool(IslandConfig.KEY_LIVE_ENABLED, it)
                     host.notifySystemUi()
                 }
 
@@ -305,6 +435,83 @@ fun IslandSettingsScreen(onBack: () -> Unit) {
                 ) {
                     showOnAod = it
                     host.setBool(IslandConfig.KEY_SHOW_ON_AOD, it)
+                    host.notifySystemUi()
+                }
+            }
+
+            // ---------------- 状态芯片（chip）：长度 + 样式 ----------------
+            Spacer(Modifier.height(4.dp))
+            IslandCard {
+                Text(
+                    "状态芯片",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "状态栏那条 chip 与它展开后的卡片。长度由文字字数控制，" +
+                        "样式改动下一次刷新（≤1 秒）就会体现在展开卡上。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                IslandDivider()
+
+                IslandSliderRow(
+                    title = "芯片文字上限",
+                    value = chipTextMax,
+                    min = 0,
+                    max = 24,
+                    unit = "字",
+                    subtitle = "0 = 不限。超出部分截断并补「…」，芯片因此不会挤满状态栏",
+                ) {
+                    chipTextMax = it
+                    host.setInt(IslandConfig.KEY_CHIP_TEXT_MAX, it)
+                    host.notifySystemUi()
+                }
+
+                IslandDivider()
+
+                IslandSliderRow(
+                    title = "展开卡圆角",
+                    value = chipCornerDp,
+                    min = 0,
+                    max = 44,
+                    unit = "dp",
+                    subtitle = "芯片展开后那张卡的圆角半径",
+                ) {
+                    chipCornerDp = it
+                    host.setInt(IslandConfig.KEY_CHIP_CORNER_DP, it)
+                    host.notifySystemUi()
+                }
+
+                IslandDivider()
+
+                IslandSliderRow(
+                    title = "展开卡标题字号",
+                    value = chipTitleSp,
+                    min = 12,
+                    max = 26,
+                    unit = "sp",
+                    subtitle = "卡片上那行标题的字号",
+                ) {
+                    chipTitleSp = it
+                    host.setInt(IslandConfig.KEY_CHIP_TITLE_SP, it)
+                    host.notifySystemUi()
+                }
+
+                IslandDivider()
+
+                IslandSliderRow(
+                    title = "展开卡底色暗度",
+                    value = chipDark,
+                    min = 0,
+                    max = 100,
+                    unit = "%",
+                    subtitle = "0 = 基本只用专辑取色（偏亮）；100 = 几乎纯黑",
+                ) {
+                    chipDark = it
+                    host.setInt(IslandConfig.KEY_CHIP_DARK, it)
                     host.notifySystemUi()
                 }
             }
@@ -410,6 +617,111 @@ private fun IslandSectionTitle(text: String) {
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(start = 4.dp),
     )
+}
+
+/**
+ * 状态总览卡：把原来"三行灰字 + 两个文字按钮"压成一张能一眼看懂的卡。
+ *
+ * 设计要点：
+ *  · 左边一个圆形徽标（"岛"）—— 纯文字徽标，不依赖图标库；
+ *  · 中间是状态描述（关闭 / 未注入 / 运行中），三种状态用一句话说清楚；
+ *  · 右边一枚胶囊标签，颜色即状态（primary=正常、errorContainer=异常）；
+ *  · 下面两个动作：主操作=重启系统界面（注入失败时最常用），次操作=预览外观。
+ */
+@Composable
+private fun IslandHeroCard(
+    status: String?,
+    enabled: Boolean,
+    onRestart: () -> Unit,
+    onPreview: () -> Unit,
+) {
+    val injected = status != null
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHighest
+        ),
+    ) {
+        Column(Modifier.padding(20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "岛",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "锁屏岛",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        when {
+                            !enabled -> "已在设置里关闭，锁屏上不会出现"
+                            injected -> "已注入系统界面，正在跟随锁屏工作"
+                            else -> "尚未注入，重启系统界面后生效"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                StatusPill(
+                    text = if (injected) "运行中" else "未注入",
+                    ok = injected,
+                )
+            }
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(onClick = onRestart, shape = RoundedCornerShape(14.dp)) {
+                    Text("重启系统界面")
+                }
+                FilledTonalButton(onClick = onPreview, shape = RoundedCornerShape(14.dp)) {
+                    Text("预览外观")
+                }
+            }
+        }
+    }
+}
+
+/** 状态胶囊：颜色即状态，避免用户去读那几行技术细节 */
+@Composable
+private fun StatusPill(text: String, ok: Boolean) {
+    val bg = if (ok) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        MaterialTheme.colorScheme.errorContainer
+    }
+    val fg = if (ok) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onErrorContainer
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(bg)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(
+            text,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = fg,
+        )
+    }
 }
 
 @Composable
@@ -561,43 +873,11 @@ private class IslandSettingsHost(private val context: Context) {
     }
 
     /**
-     * 把当前设置写成快照文件。
-     * 以 [ConfigSnapshot.ALL_KEYS] 为唯一来源（[ConfigSnapshot.buildValues]），
-     * 绝不手抄 key 列表 —— 手抄漏键会让打开一次设置界面就抹掉某个配置（真机事故）。
+     * 把当前设置写成快照文件（逻辑抽到 [ConfigPush]，供开机恢复默认等复用）。
+     * key 列表以 [ConfigSnapshot.ALL_KEYS] 为唯一来源，
+     * 绝不手抄 —— 手抄漏键会让打开一次设置界面就抹掉某个配置（真机事故）。
      */
-    private fun writeConfigSnapshot(): String? {
-        return try {
-            val stored = HashMap<String, Any?>()
-            runCatching { ConfigStore.get(context)?.all?.forEach { (k, v) -> stored[k] = v } }
-            val values = ConfigSnapshot.buildValues(stored, IslandConfig.SNAPSHOT_DEFAULTS)
-            val text = ConfigSnapshot.encode(values)
-
-            val written = mutableListOf<String>()
-            for (relative in IslandConfig.SNAPSHOT_RELATIVE_PATHS) {
-                try {
-                    val base = Environment.getExternalStorageDirectory()
-                    val file = java.io.File(base, relative)
-                    val dir = file.parentFile
-                    if (dir != null && !dir.exists()) dir.mkdirs()
-                    file.writeText(text, Charsets.UTF_8)
-                    written.add(file.absolutePath)
-                } catch (_: Throwable) {
-                    // 单条路径失败无所谓，继续试下一个
-                }
-            }
-
-            // 内部存储兜底：外部存储完全不可用时至少留一份
-            if (written.isEmpty()) {
-                runCatching {
-                    java.io.File(context.filesDir, IslandConfig.SNAPSHOT_FILE_NAME)
-                        .writeText(text, Charsets.UTF_8)
-                }
-            }
-            text
-        } catch (_: Throwable) {
-            null
-        }
-    }
+    private fun writeConfigSnapshot(): String? = ConfigPush.writeSnapshot(context)
 
     fun restartSystemUi() {
         try {
@@ -624,6 +904,10 @@ private class IslandSettingsHost(private val context: Context) {
             .putBoolean(IslandConfig.KEY_DEBUG_ALWAYS_SHOW, IslandConfig.DEF_DEBUG_ALWAYS_SHOW)
             .putBoolean(IslandConfig.KEY_DEBUG_LOG, IslandConfig.DEF_DEBUG_LOG)
             .putInt(IslandConfig.KEY_MUSIC_STYLE, IslandConfig.DEF_MUSIC_STYLE)
+            .putBoolean(IslandConfig.KEY_LIVE_ENABLED, IslandConfig.DEF_LIVE_ENABLED)
+            // 恢复默认 = 用户亲手回到初始状态，熔断标记必须一并清掉，
+            // 否则默认的「关」会在下次开机被当成熔断关闭又打开。
+            .putBoolean(IslandConfig.KEY_BREAKER_OFF, false)
             .apply()
         notifySystemUi()
     }

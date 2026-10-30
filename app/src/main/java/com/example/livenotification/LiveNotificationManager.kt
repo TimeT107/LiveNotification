@@ -38,10 +38,19 @@ class LiveNotificationManager(
     private var createdWhenFlight: Long = 0L
 
     fun createChannel() {
+        createChannelWith(NotificationManager.IMPORTANCE_HIGH)
+    }
+
+    /**
+     * 按指定重要性创建/重建渠道（「自定义实时通知优先级」入口）。
+     * 已存在渠道的重要性变更会被系统忽略，重建只影响之后发出的新通知；
+     * 行程通知是分钟级刷新的，改完很快生效。
+     */
+    fun createChannelWith(importance: Int) {
         val channel = NotificationChannel(
             CHANNEL_ID,
             "实时通知",
-            NotificationManager.IMPORTANCE_HIGH
+            importance
         )
         channel.description = "Pixel Live Chip 动态通知"
         manager.createNotificationChannel(channel)
@@ -234,6 +243,34 @@ class LiveNotificationManager(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
             builder.setStyle(buildProgressStyle(data))
             enablePromotedOngoing(builder, chipText(data))
+
+            // ============ 展开态三段式（流体云 expanded）============
+            // 行程属于「文本信息对称」场景，核心区用 mirror 左右对称：
+            //   出发站 / 到达站 两列对置，下面是各自时刻。
+            ChipCardExtras.attach(
+                builder,
+                ChipCardSpec(
+                    lead = if (isFlight) data.title else data.title,
+                    leadSub = buildString {
+                        if (data.seat.isNotBlank()) append("座位 ${data.seat}")
+                        if (isFlight && data.boardingGate.isNotBlank()) {
+                            if (isNotEmpty()) append(" · ")
+                            append("登机口 ${data.boardingGate}")
+                        }
+                    },
+                    time = autoStatus,
+                    core = data.startStation,
+                    line2 = data.endStation,
+                    mirrorLeftSub = "${shortDate} ${data.startTime} 开",
+                    mirrorRightSub = data.endTime,
+                    footLeft = data.bottomText.ifBlank { countdown },
+                    footRight = countdown,
+                    progress = data.progress,
+                    accent = if (isFlight) ChipCard.FLIGHT else ChipCard.TRAIN,
+                    center = ChipCenterStyle.MIRROR,
+                    trailing = ChipTrailingStyle.PROGRESS,
+                )
+            )
         } else {
             // 低版本回退
             val detail = if (isFlight) {
@@ -273,6 +310,13 @@ class LiveNotificationManager(
                     .bigText(detail)
             )
             builder.setProgress(100, data.progress, false)
+        }
+
+        // ★ 显示顺序层：行程默认排最前，仅当出现更高优先组（用户自定义顺序）时让位。
+        // 让位时回滚去重状态，否则下次刷新同内容会被去重挡掉、永远补不回来。
+        if (!LiveDisplayOrderSettings.shouldPost(context, LiveDisplayOrderSettings.GROUP_TRIP)) {
+            if (isFlight) lastHashFlight = 0 else lastHashTrain = 0
+            return
         }
 
         manager.notify(notificationId, builder.build())

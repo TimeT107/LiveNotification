@@ -32,6 +32,11 @@ object Glyphs {
     const val HEADPHONES = 10
     const val USB = 11
 
+    // ============ chip 卡片控制行（横向卡片样式）============
+    const val HEART_FILL = 12
+    const val HEART_LINE = 13
+    const val CAST = 14
+
     private const val VIEWPORT = 24f
 
     fun create(context: Context, glyph: Int, color: Int): Drawable {
@@ -166,9 +171,69 @@ object Glyphs {
                 val dotBottom = Path().apply { addCircle(12f, 20.2f, 1.7f, Path.Direction.CW) }
                 path.op(dotBottom, Path.Op.UNION)
             }
+
+            /**
+             * 心形（收藏）。HEART_FILL 实心；HEART_LINE = 外形减去缩小副本
+             * （TintedPathDrawable 只会填充，没有 stroke，用 DIFFERENCE 造空心）。
+             */
+            HEART_FILL, HEART_LINE -> {
+                val heart = heartPath()
+                if (glyph == HEART_LINE) {
+                    val m = android.graphics.Matrix().apply {
+                        setScale(0.72f, 0.72f, 12f, 12.4f)
+                    }
+                    val inner = heartPath().apply { transform(m) }
+                    heart.op(inner, Path.Op.DIFFERENCE)
+                }
+                path.set(heart)
+            }
+
+            /**
+             * 输出（"正在播放"式广播图标）：中心圆点 + 两道上方弧。
+             * 弧带 = 圆环 ∩ 点中心以上的矩形，开口朝下。
+             */
+            CAST -> {
+                path.addCircle(12f, 15.4f, 2.1f, Path.Direction.CW)
+                // ring() 参数是 (cx, cy, rOuter, rInner)，外半径必须在前；
+                // 写反了差集恒为空，两道弧会整体消失
+                val band1 = ring(12f, 15.4f, 7.0f, 5.2f)
+                band1.op(
+                    Path().apply { addRect(4.5f, 8.4f, 19.5f, 15.4f, Path.Direction.CW) },
+                    Path.Op.INTERSECT
+                )
+                path.op(band1, Path.Op.UNION)
+                val band2 = ring(12f, 15.4f, 11.0f, 9.2f)
+                band2.op(
+                    Path().apply { addRect(1.0f, 4.4f, 23f, 15.4f, Path.Direction.CW) },
+                    Path.Op.INTERSECT
+                )
+                path.op(band2, Path.Op.UNION)
+            }
         }
 
         return TintedPathDrawable(path, color, VIEWPORT)
+    }
+
+    /** 标准心形轮廓（Material favorite 的近似，24 视口） */
+    private fun heartPath(): Path = Path().apply {
+        moveTo(12f, 21.2f)
+        cubicTo(11.4f, 20.7f, 3.2f, 14.6f, 3.2f, 9.2f)
+        cubicTo(3.2f, 6.2f, 5.5f, 4f, 8.2f, 4f)
+        cubicTo(9.9f, 4f, 11.3f, 4.9f, 12f, 6.2f)
+        cubicTo(12.7f, 4.9f, 14.1f, 4f, 15.8f, 4f)
+        cubicTo(18.5f, 4f, 20.8f, 6.2f, 20.8f, 9.2f)
+        cubicTo(20.8f, 14.6f, 12.6f, 20.7f, 12f, 21.2f)
+        close()
+    }
+
+    /** 圆环（外半径-内半径） */
+    private fun ring(cx: Float, cy: Float, rOuter: Float, rInner: Float): Path {
+        val p = Path()
+        p.addCircle(cx, cy, rOuter, Path.Direction.CW)
+        val inner = Path()
+        inner.addCircle(cx, cy, rInner, Path.Direction.CW)
+        p.op(inner, Path.Op.DIFFERENCE)
+        return p
     }
 
     /**

@@ -17,6 +17,16 @@ import android.util.Log
  */
 class MusicNotificationListener : NotificationListenerService() {
 
+    companion object {
+        /** 当前监听器是否已连接（onListenerConnected/Disconnected 维护） */
+        @Volatile
+        var isConnected: Boolean = false
+            private set
+
+        fun componentName(context: Context): ComponentName =
+            ComponentName(context, MusicNotificationListener::class.java)
+    }
+
     private lateinit var mediaSessionManager: MediaSessionManager
 
     override fun onCreate() {
@@ -28,6 +38,27 @@ class MusicNotificationListener : NotificationListenerService() {
         MediaSessionStore.refresh(this)
     }
 
+    override fun onListenerConnected() {
+        isConnected = true
+        super.onListenerConnected()
+    }
+
+    /**
+     * 掉线自动重绑。真机已知问题：装新 APK / SystemUI 重启后，系统把
+     * 监听器断开且**不会自动重绑** —— 上游一断，音乐数据（MusicStore）和
+     * 导航识别（NavigationNotificationHandler）同时失联，
+     * 表现为「音乐没 chip、导航没实时通知」。
+     * requestRebind() 是官方提供的恢复入口（API 24+）。
+     */
+    override fun onListenerDisconnected() {
+        isConnected = false
+        runCatching {
+            NotificationListenerService.requestRebind(
+                ComponentName(this, MusicNotificationListener::class.java)
+            )
+        }
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
 
         // ★ ① 快递识别
@@ -35,6 +66,9 @@ class MusicNotificationListener : NotificationListenerService() {
 
         // ★ ② 验证码识别
         VerificationNotificationHandler.handle(this, sbn)
+
+        // ★ ③ 导航/打车/外卖识别（高德、滴滴、美团等，见 NavigationNotificationHandler）
+        NavigationNotificationHandler.handle(this, sbn)
 
         // ③ 以下为音乐处理
         if (sbn.notification.category != Notification.CATEGORY_TRANSPORT) return
@@ -72,6 +106,11 @@ class MusicNotificationListener : NotificationListenerService() {
             MusicStore.clear()
             // ★ 刷新多 session 列表
             MediaSessionStore.refresh(this)
+        }
+
+        // ★ 板块H：数据源通知（高德/美团等）被划掉/撤回时，撤回我们的实时出行卡
+        if (NavigationNotificationHandler.TARGET_APPS.containsKey(sbn.packageName)) {
+            NavigationLiveManager.cancelAll(this)
         }
     }
 
@@ -168,6 +207,9 @@ class MusicNotificationListener : NotificationListenerService() {
                 lastPauseTime = lastPauseTime
             )
         )
+
+        // 落盘「上次播放」，App 冷启动后首页音乐卡片不消失
+        MusicStore.saveLastPlayed(this)
 
         try {
             val svcIntent = android.content.Intent(this, LiveService::class.java)

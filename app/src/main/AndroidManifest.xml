@@ -13,12 +13,18 @@
     <!-- 开机自启 -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
     <!-- 短信读取（快递自动识别） -->
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
     <uses-permission android:name="android.permission.READ_SMS" />
 
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+    <!-- 教务系统读取：WebView 要联网 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
@@ -61,12 +67,43 @@
             android:launchMode="singleTask"
             android:label="@string/app_name"
             android:theme="@style/Theme.LiveNotificationDemo"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- ============ 可选桌面图标（activity-alias 方案）============
+             用户要求「增加一个可选的软件图标」：桌面图标在 Android 里是
+             编译期资源，运行时**换不了**同一个 Activity 的 icon，
+             唯一正规做法就是准备两个 alias，同一时刻只启用一个。
+             规则由 AppIconSettings 维护（PackageManager.setComponentEnabledSetting）。
+
+             ⚠ 两个 alias 的 intent-filter 完全一样、只有 icon 不同，
+               同一时刻必须只有一个 enabled，否则桌面会出现两个图标。 -->
+        <activity-alias
+            android:name=".LauncherDefault"
+            android:targetActivity=".MainActivity"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
+            android:label="@string/app_name">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherMascot"
+            android:targetActivity=".MainActivity"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_mascot"
+            android:roundIcon="@mipmap/ic_launcher_mascot"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
 
         <!-- 前台服务 -->
         <service
@@ -114,6 +151,16 @@
             android:name=".MediaActionReceiver"
             android:exported="false" />
 
+        <!-- 高德进程 hook 回传的导航转向原始片段（跨 UID，必须 exported，
+             接收端用 sentFromUid 校验来源确实是高德） -->
+        <receiver
+            android:name=".NaviBridgeReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.example.livenotification.NAVI_BRIDGE" />
+            </intent-filter>
+        </receiver>
+
         <receiver
             android:name=".VerificationActionReceiver"
             android:exported="false" />
@@ -121,6 +168,8 @@
         <receiver
             android:name=".FlashlightActionReceiver"
             android:exported="false" />
+
+        <!-- WorkManager 自动初始化由 androidx.startup 提供，无需手动注册 -->
 
         <!-- 音乐微件 -->
         <receiver
@@ -147,6 +196,13 @@
         </receiver>
 
         <!-- ================= 锁屏岛（合并自 LockScreenIsland 模块） ================= -->
+
+        <!-- 实时通知卡片实验台：发一条演示通知，看 chip 点开后的自绘样式 -->
+        <activity
+            android:name=".ChipCardLabActivity"
+            android:exported="true"
+            android:label="实时通知卡片"
+            android:theme="@style/Theme.LiveNotificationDemo" />
 
         <!-- 外观自检页：用同一个 IslandView 渲染各状态 -->
         <activity
@@ -218,6 +274,28 @@
             </intent-filter>
         </service>
 
+        <!-- 降噪快捷磁贴：控制中心点按循环切换 降噪/通透/关闭 -->
+        <service
+            android:name=".NoiseTileService"
+            android:label="降噪切换"
+            android:icon="@drawable/ic_noise"
+            android:exported="true"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+    <!-- 崩溃日志抓取：txt 通过分享发出去（微信/QQ/网盘） -->
+    <provider
+        android:name="androidx.core.content.FileProvider"
+        android:authorities="${applicationId}.fileprovider"
+        android:exported="false"
+        android:grantUriPermissions="true">
+        <meta-data
+            android:name="android.support.FILE_PROVIDER_PATHS"
+            android:resource="@xml/file_paths" />
+    </provider>
     </application>
 
 </manifest>

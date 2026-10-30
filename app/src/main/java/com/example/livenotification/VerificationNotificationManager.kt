@@ -169,6 +169,21 @@ class VerificationNotificationManager(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
             builder.setRequestPromotedOngoing(true)
             builder.setShortCriticalText("验证码")
+
+            // ============ 展开态三段式 ============
+            // 验证码是纯文本强调场景（text-highlight）：码要一眼能抄，给复制按钮。
+            ChipCardExtras.attach(
+                builder,
+                ChipCardSpec(
+                    lead = "验证码",
+                    time = "",
+                    core = data.code,
+                    action = "复制",
+                    accent = ChipCard.VERIFY,
+                    center = ChipCenterStyle.TEXT,
+                    trailing = ChipTrailingStyle.BUTTONS,
+                )
+            )
         }
 
         manager.notify(NOTIFICATION_ID, builder.build())

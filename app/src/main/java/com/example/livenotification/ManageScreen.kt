@@ -17,13 +17,20 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Flight
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Train
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -56,7 +63,6 @@ fun ManageScreen(
             }
         )
     }
-
     AnimatedContent(
         targetState = subPage,
         transitionSpec = {
@@ -97,6 +103,42 @@ fun ManageScreen(
                 )
             }
 
+            // ★ 耳机降噪：入口从首页/底部标签收拢到管理页（快捷切换在控制中心磁贴）
+            "buds" -> {
+                SubPageScaffold("耳机降噪", { onSubPageChange(null) }) {
+                    BudsControlScreen()
+                }
+            }
+
+            // ★ 锁屏岛/气泡/小组件：从首页收拢到管理页（2026-10-30）
+            // 这三个设置页自带 Scaffold + 返回头，直接作为整页子页面用
+            "island" -> IslandSettingsScreen(onBack = { onSubPageChange(null) })
+
+            "bubble" -> BubbleSettingsScreen(onBack = { onSubPageChange(null) })
+
+            "widgets" -> LockWidgetSettingsScreen(onBack = { onSubPageChange(null) })
+
+            // ★ 自定义实时通知优先级
+            "priority" -> {
+                SubPageScaffold("实时通知优先级", { onSubPageChange(null) }) {
+                    LivePriorityScreen()
+                }
+            }
+
+            // ★ 崩溃日志抓取
+            "crash" -> {
+                SubPageScaffold("崩溃日志抓取", { onSubPageChange(null) }) {
+                    CrashLogScreen()
+                }
+            }
+
+            // ★ 导航抓取诊断（hook 链路三段体检）
+            "navi_probe" -> {
+                SubPageScaffold("导航抓取诊断", { onSubPageChange(null) }) {
+                    NaviProbeScreen()
+                }
+            }
+
             "trip" -> {
                 TripTypeSelectScreen(
                     onBack = { onSubPageChange(null) },
@@ -134,6 +176,41 @@ fun ManageScreen(
                     onBack = { onSubPageChange("settings") }
                 )
             }
+        }
+    }
+}
+
+/**
+ * 带返回头的通用子页面骨架（耳机降噪、优先级这类没有自带 Scaffold 的内容用）。
+ * 锁屏岛/气泡/小组件的设置页自带 Scaffold，不走这里。
+ */
+@Composable
+private fun SubPageScaffold(
+    title: String,
+    onBack: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "返回"
+                )
+            }
+            Text(
+                title,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        Box(Modifier.weight(1f)) {
+            content()
         }
     }
 }
@@ -233,6 +310,69 @@ private fun ManageMainScreen(
             title = "历史记录",
             subtitle = "查看、编辑、恢复历史通知",
             onClick = { onNavigate("history") }
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        ManageCard(
+            icon = Icons.Filled.Headphones,
+            title = "耳机降噪",
+            subtitle = "连接耳机、切换降噪/通透/关闭（控制中心已加快捷磁贴）",
+            onClick = { onNavigate("buds") }
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        ManageCard(
+            icon = Icons.Filled.Widgets,
+            title = "锁屏岛",
+            subtitle = "样式 / 位置与大小 / 调试日志",
+            onClick = { onNavigate("island") }
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        ManageCard(
+            icon = Icons.Filled.Chat,
+            title = "气泡通知",
+            subtitle = "微信 / QQ 消息接成原生气泡",
+            onClick = { onNavigate("bubble") }
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        ManageCard(
+            icon = Icons.Filled.Settings,
+            title = "锁屏小组件",
+            subtitle = "三种风格 / 电量·日期 / 下一张卡",
+            onClick = { onNavigate("widgets") }
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        ManageCard(
+            icon = Icons.Filled.Tune,
+            title = "实时通知优先级",
+            subtitle = "行程 / 出行 / 音乐三组通知的提醒强度",
+            onClick = { onNavigate("priority") }
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        ManageCard(
+            icon = Icons.Filled.BugReport,
+            title = "崩溃日志抓取",
+            subtitle = "系统崩溃后一键抓日志打包成 txt，可直接分享",
+            onClick = { onNavigate("crash") }
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        ManageCard(
+            icon = Icons.Filled.Navigation,
+            title = "导航抓取诊断",
+            subtitle = "高德转向信息抓不到？看这里哪一段断了",
+            onClick = { onNavigate("navi_probe") }
         )
 
         Spacer(Modifier.height(12.dp))

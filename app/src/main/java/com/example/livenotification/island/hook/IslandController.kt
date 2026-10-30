@@ -1,7 +1,10 @@
 package com.example.livenotification.island.hook
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.os.PowerManager
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.os.Handler
 import android.os.Looper
@@ -14,6 +17,7 @@ import com.example.livenotification.island.config.IslandConfig
 import com.example.livenotification.island.media.MediaRepository
 import com.example.livenotification.island.media.MediaSnapshot
 import com.example.livenotification.island.media.SystemStatusRepository
+import com.example.livenotification.HookIds
 import com.example.livenotification.island.ui.IslandView
 import com.example.livenotification.island.ui.NotifItem
 import com.example.livenotification.island.util.IslandLog
@@ -65,6 +69,44 @@ class IslandController(
 
     private val handler = Handler(Looper.getMainLooper())
     private var polling = false
+
+    /**
+     * 屏幕亮灭广播：亮屏/熄屏都必须立刻重算可见性。
+     *
+     * 为什么必须自己监听（真机 bug 2026-10-30）：
+     * 息屏时 isInteractive 门禁把岛 GONE 并停掉轮询；而 keyguardShowing
+     * 在这台 ROM 上从锁屏→AOD→亮屏全程是 true，没有任何被 hook 的输入
+     * 发生变化 → 没人调 updateVisibility() → 亮屏后岛永远回不来。
+     * SCREEN_ON/OFF 广播是唯一保证能到的信号。
+     */
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_SCREEN_OFF,
+                Intent.ACTION_USER_PRESENT -> handler.post {
+                    updateVisibility()
+                }
+            }
+        }
+    }
+
+    private var screenReceiverRegistered = false
+
+    /** 在 SystemUI 进程注册屏幕亮灭广播（attach 成功后调用一次） */
+    fun registerScreenStateReceiver() {
+        if (screenReceiverRegistered) return
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            context.registerReceiver(screenStateReceiver, filter)
+            screenReceiverRegistered = true
+            log.i("屏幕亮灭广播已注册（亮屏/熄屏触发可见性重算）")
+        }.onFailure { log.e("注册屏幕广播失败", it) }
+    }
 
     @Volatile
     private var island: IslandView? = null
@@ -184,6 +226,8 @@ class IslandController(
 
     private data class RenderPlan(
         val snapshot: MediaSnapshot?,
+        /** 由主线程扫描通知栈得到的实时通知（后台线程只读快照，见 maybeRefreshLive） */
+        val live: com.example.livenotification.island.live.LiveFeed.Item?,
         val chip: com.example.livenotification.island.media.StatusChip?,
         val cfg: Cfg,
         val signature: String,
@@ -209,15 +253,38 @@ class IslandController(
     private fun buildRenderPlan(): RenderPlan {
         val cfg = readConfig()
         val snapshot = media.poll()
-        val chip = if (snapshot == null) status.currentChip() else null
-        lastHadContent = snapshot != null || chip != null
+        // 实时通知的采集必须在主线程（要遍历 View 树），所以后台只读上一轮的结果。
+        // 代价是"实时通知出现在岛上"最多晚一个轮询周期（1s），可以接受。
+        val liveCandidate = if (cfg.liveEnabled) lastLiveItem else null
+        // ============ 优先级里的一个坑（真机踩到）============
+        //
+        // 原规则是「只要有媒体会话，媒体就占岛」。但媒体会话在**暂停**时依然存在
+        // （Apple Music 暂停后 session 一直挂着，state=PAUSED），结果就是：
+        // 只要用户后台留着播放器，导航/快递这些实时通知**永远上不了岛**。
+        // 所以改成：只有**正在播**（playing=true）时媒体才独占小岛；
+        // 暂停的媒体让位给实时通知，没有实时通知时再自己显示。
+        val liveFirst = liveCandidate != null && (snapshot == null || !snapshot.playing)
+        val live = if (liveFirst) liveCandidate else null
+        val mediaShown = if (liveFirst) null else snapshot
+        // 优先级：正在播放的媒体 > 实时通知 > 暂停的媒体 > 系统状态。
+        // 充电/耳机这类状态 chip 的信息量最小，有实时通知在时不该抢位置。
+        val chip = if (mediaShown == null && live == null) status.currentChip() else null
+        lastHadContent = mediaShown != null || live != null || chip != null
 
         val signature = when {
+            mediaShown != null -> "media|${mediaShown.packageName}|${mediaShown.title}|" +
+                "${mediaShown.artist}|${mediaShown.playing}|${mediaShown.albumArt?.hashCode()}|" +
+                "${mediaShown.durationMs}"
+
+            live != null -> "live|${live.signature}"
+
+            chip != null -> "status|${chip.glyph}|${chip.text}|${chip.detail}"
+
+            // 暂停的媒体排在状态 chip 之后，但状态 chip 为 null 时要落回媒体，
+            // 否则暂停时岛会突然变成"锁屏岛已就绪"。
             snapshot != null -> "media|${snapshot.packageName}|${snapshot.title}|" +
                 "${snapshot.artist}|${snapshot.playing}|${snapshot.albumArt?.hashCode()}|" +
                 "${snapshot.durationMs}"
-
-            chip != null -> "status|${chip.glyph}|${chip.text}|${chip.detail}"
 
             else -> "idle"
         }
@@ -225,7 +292,9 @@ class IslandController(
         val visible = island?.visibility == View.VISIBLE
         val flip = if (!cfg.debugAlwaysShow) lastHadContent != visible else !visible
 
-        return RenderPlan(snapshot, chip, cfg, signature, flip)
+        // snapshot 传 mediaShown：被实时通知顶替时，视图层不该再拿到媒体数据，
+        // 否则 applyContent 的 snapshot 分支会把 LIVE 内容覆盖成音乐。
+        return RenderPlan(mediaShown, live, chip, cfg, signature, flip)
     }
 
     /** 主线程：应用渲染计划 */
@@ -286,7 +355,20 @@ class IslandController(
             )
         }
 
-        val stateChanged = applyContent(view, plan.snapshot, plan.chip, plan.cfg)
+        // ============ 实时通知：主线程扫描（内部节流） ============
+        //
+        // 扫描要遍历通知栈 + 反射取 sbn + 读 extras，只能在主线程做；
+        // 音乐锁屏期间没有岛可显示，直接跳过（也省掉每秒一次遍历）。
+        if (plan.cfg.liveEnabled && musicLock == null) {
+            // plan.snapshot 非空 = 这一帧岛在显示媒体（正在播的）
+            maybeRefreshLive(view, plan.cfg, plan.snapshot != null)
+        } else if (lastLiveItem != null) {
+            lastLiveItem = null
+            releaseLiveRowSuppression()
+        }
+        val liveNow = if (plan.snapshot == null && plan.cfg.liveEnabled) lastLiveItem else null
+
+        val stateChanged = applyContent(view, plan.snapshot, liveNow, plan.chip, plan.cfg)
         if (plan.signature != renderedSignature || stateChanged) {
             renderedSignature = plan.signature
         }
@@ -296,8 +378,9 @@ class IslandController(
             view.setProgress(snap.positionMs, snap.durationMs)
             if (snap.durationMs > 0) view.setSeekBarMax(1000)
             musicLock?.setProgress(snap.positionMs, snap.durationMs)
-        } else if (snap == null && morphExpanded) {
-            // 媒体没了就复位到小岛形态（中岛只展示媒体内容）
+        } else if (snap == null && morphExpanded && view.state != IslandView.STATE_LIVE) {
+            // 媒体没了就复位到小岛形态（中岛只展示媒体内容）。
+            // 实时通知例外：它的中岛形态本来就是用户主动点开的，不能被每秒的轮询收回去。
             resetMorph()
         }
 
@@ -332,6 +415,9 @@ class IslandController(
     /** 上一次读到的覆盖层状态，用于检测变化 */
     @Volatile
     private var lastOverlayState: OverlayState? = null
+
+    /** 本进程是否已经打过一次"亮屏视图树"诊断（只打一次，避免刷日志） */
+    private var dumpedWakeTree = false
 
     /** 拖动进度是否已越过 0.5（用于避免每帧写日志） */
     private var lastDragCrossedHalf = false
@@ -606,6 +692,7 @@ class IslandController(
 
         applyConstraints(reason = "attach")
         startWatchdog()
+        registerScreenStateReceiver()
         verifyAttached(1500L)
         verifyAttached(4000L)
         onVisibilityInputChanged()
@@ -967,6 +1054,8 @@ class IslandController(
 
         musicLock = v
         musicMode = true
+        // 诊断：进音乐锁屏后打一次视图树，确认媒体控件的真实类名（压制策略要按它来）
+        handler.postDelayed({ dumpShadeTreeForDiagnosis(container) }, 900L)
         // mini 时钟：隐藏系统时钟/日期，由 MusicLockView 自绘（用户要求的"系统没有的形态"）
         runCatching { hideSystemClockForMusic() }
         // 亮屏恢复时，系统会先让通知栈可见、我们随后才压下去 ——
@@ -995,6 +1084,52 @@ class IslandController(
 
     /** 被我们临时隐藏的通知容器（原可见性，退出时逐条还原） */
     private val hiddenNotifViews = ArrayList<Pair<android.view.View, Int>>()
+
+    /**
+     * 音乐锁屏期间**要吞掉"变可见"写入**的视图（通知栈 / 媒体控件容器）。
+     *
+     * ============ 为什么需要它（真机反馈：亮屏闪一下）============
+     *
+     * 只把 alpha 写成 0 是"我改了就算"，但屏幕点亮那一刻 SystemUI 会自己把
+     * 通知栈 / 媒体控件重新设成可见（keyguard 场景重建 → setVisibility/setAlpha），
+     * 它写完我们才在 60ms 后才补压一次 —— 那几帧用户是看得见的。
+     *
+     * 所以在 View 的 setter 上直接吞掉"要显示"的写入（和时钟那套冻结同一个机制）。
+     * 记录实例 + 类名双保险：视图被 SystemUI 重建后实例会换，靠类名还能兜住。
+     */
+    private val suppressedNotifViews = java.util.Collections.newSetFromMap(
+        java.util.WeakHashMap<android.view.View, Boolean>()
+    )
+
+    /** 媒体控件容器类名关键字（真机视图树里是 MediaScrollView / MediaCarousel* 一族） */
+    private val MEDIA_VIEW_HINTS = arrayOf("MediaScrollView", "MediaCarousel", "MediaViewHolder")
+
+    /**
+     * 当前是否处于"音乐锁屏应在、通知/媒体必须被压住"的时段。
+     *
+     * 刻意**不**用 `musicLock != null`：息屏时音乐视图会被收掉（musicLock=null），
+     * 而期望形态仍是音乐锁屏 —— 亮屏那一刻正是在这个空窗期里闪的。
+     */
+    private fun musicLockSuppressionActive(): Boolean =
+        musicLock != null ||
+            (desiredForm == FORM_MUSIC && keyguardShowing && !keyguardOccluded)
+
+    /** 这个视图的"要显示"写入该不该被吞掉 */
+    private fun isSuppressedByMusicLock(v: android.view.View): Boolean {
+        if (!musicLockSuppressionActive()) return false
+        // ============ AOD 期间一律不吞（2026-10-30 二次修复）============
+        //
+        // 息屏进入 AOD 时 SystemUI 会重排整套锁屏视图（包括媒体控件）。
+        // 这时如果我们还在吞"变可见"的写入，AOD 的可视状态就是被我们
+        // 篡改过的中间态 —— 用户看到的现象是"息屏后挂着一整块系统媒体控件、
+        // 指纹也按不出来"。AOD 上不该有我们任何痕迹，所以直接放行。
+        if (dozing || dozingDebounced) return false
+        if (suppressedNotifViews.contains(v)) return true
+        // 实例被重建（锁屏场景重建 / 通知栈重挂）时，按类名兜底
+        val cn = v.javaClass.simpleName
+        if (cn.equals("NotificationStackScrollLayout", ignoreCase = true)) return true
+        return MEDIA_VIEW_HINTS.any { cn.contains(it, ignoreCase = true) }
+    }
 
     /**
      * 把 KeyguardRootView 里的**通知容器**设为 INVISIBLE。
@@ -1069,6 +1204,9 @@ class IslandController(
                     // 与 INVISIBLE 不同：这里只把 alpha 归零、保持 VISIBLE，
                     // 这样后续可以由转场进度**实时**调节 alpha（拖动中就淡入淡出）。
                     v.alpha = 0f
+                    // 顺手登记进"吞显示写入"名单：亮屏那一刻 SystemUI 会把 alpha 写回 1，
+                    // 只靠这行赋值追不上（真机反馈的"闪一下"）
+                    suppressedNotifViews.add(v)
                     log.i("音乐锁屏：通知宿主 " + cn + " 交给转场进度控制透明度")
                 }
                 continue
@@ -1119,6 +1257,49 @@ class IslandController(
             }
         }
         hiddenNotifViews.clear()
+        // 退出音乐锁屏后立刻解除"吞显示写入"，否则通知栏会一直是空的
+        suppressedNotifViews.clear()
+    }
+
+    /**
+     * 诊断：把宿主窗口里和"通知 / 媒体 / Compose"相关的视图打出来。
+     *
+     * 用来定位「亮屏闪现」到底是谁在显示 —— 只有知道媒体控件是哪个类的实例
+     * （Compose 元素还是 MediaScrollView 一族），才能对症压制。
+     * 只在 debug 日志开启时打，避免污染正常日志。
+     */
+    private fun dumpShadeTreeForDiagnosis(root: View) {
+        runCatching {
+            val sb = StringBuilder()
+            var hits = 0
+            val queue = ArrayDeque<Pair<View, Int>>()
+            queue.addLast(root to 0)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 600) {
+                val (v, depth) = queue.removeFirst()
+                visited++
+                val cn = v.javaClass.simpleName
+                val interesting = cn.contains("Media", true) ||
+                    cn.contains("Notif", true) ||
+                    cn.contains("Stack", true) ||
+                    cn.contains("Carousel", true) ||
+                    cn.contains("Compose", true)
+                if (interesting) {
+                    hits++
+                    sb.append("  ".repeat(depth.coerceAtMost(8)))
+                        .append(cn)
+                        .append(" vis=").append(v.visibility)
+                        .append(" a=").append(String.format(java.util.Locale.US, "%.2f", v.alpha))
+                        .append(" h=").append(v.height)
+                        .append('\n')
+                }
+                // Compose 内部不再展开（几万个节点，没有意义）
+                if (v is android.view.ViewGroup && !cn.contains("Compose", true)) {
+                    for (i in 0 until v.childCount) queue.addLast(v.getChildAt(i) to depth + 1)
+                }
+            }
+            log.i("视图树诊断（节点=$visited 命中=$hits）：\n$sb")
+        }.onFailure { log.w("视图树诊断失败：${it.message}") }
     }
 
     // ------------------------------------------------------------------
@@ -1268,6 +1449,227 @@ class IslandController(
      * `StatusBarNotification` / `Notification` / `Icon` 是**框架类**
      * （boot classpath，与 SystemUI 共享同一个 Class 对象）→ 可以安全直接转型。
      */
+    // ------------------------------------------------------------------
+    // 实时通知（岛承载实时通知）
+    // ------------------------------------------------------------------
+
+    /**
+     * 上一轮扫到的实时通知（主线程写、后台线程读）。
+     *
+     * 为什么不在后台线程扫：要遍历 View 树 + 反射取 sbn，这些都不是线程安全的。
+     * 后台只负责"读这个字段"，真正的采集在主线程的 [maybeRefreshLive] 里做。
+     */
+    @Volatile
+    private var lastLiveItem: com.example.livenotification.island.live.LiveFeed.Item? = null
+
+    /** 当前所有候选实时通知（按用户设的优先级排序），左右滑动就是在它上面移动 */
+    private var liveItems: List<com.example.livenotification.island.live.LiveFeed.Item> = emptyList()
+
+    /** 当前显示的是第几条（用户滑到哪就停在哪，不被排序刷新拽回第一条） */
+    private var liveIndex = 0
+
+    /** 上次扫描时间（节流用） */
+    private var lastLiveScanMs = 0L
+
+    /**
+     * 扫描通知栈，挑出当前该由岛承载的那条实时通知。
+     *
+     * 数据源就是用户此刻真能看到的那条通知（`ln.chip.*` extras），
+     * 所以不存在"岛显示的和通知栏不一致"的可能 —— 两者读的是同一份。
+     */
+    private fun maybeRefreshLive(anchor: View, cfg: Cfg, mediaOnIsland: Boolean) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastLiveScanMs < LIVE_SCAN_MS) return
+        lastLiveScanMs = now
+
+        val stack = runCatching { notificationStack(anchor) }.getOrNull()
+        if (stack == null) {
+            if (lastLiveItem != null) log.w("实时通知：找不到通知栈，岛暂时无实时内容")
+            lastLiveItem = null
+            releaseLiveRowSuppression()
+            return
+        }
+
+        val items = runCatching {
+            com.example.livenotification.island.live.LiveFeed.collect(
+                stack = stack,
+                order = cfg.liveOrder,
+                sbnOf = { row -> entryOf(row)?.let { sbnOf(it) } },
+                maxNodes = NOTIF_MAX_NODES,
+                maxItems = 12
+            )
+        }.getOrElse {
+            log.w("实时通知：采集失败 -> ${it.message}")
+            emptyList()
+        }
+
+        // ============ 保留用户翻到的那一条（用户要求左右滑动切换）============
+        //
+        // 导航距离每隔几秒就会变，扫描一次列表就整份换新。
+        // 如果每次都无条件回到 items[0]，用户滑到第 2 条（比如快递）时
+        // 会被导航的距离刷新硬拽回第 1 条 —— 滑不动、也看不清。
+        // 所以按 key 找回原来的位置；找不到（那条没了）再按顺位收敛。
+        val keepKey = liveItems.getOrNull(liveIndex)?.key
+        val keepSig = liveItems.getOrNull(liveIndex)?.signature
+        liveItems = items
+        liveIndex = when {
+            items.isEmpty() -> 0
+            else -> {
+                val byKey = if (keepKey != null) items.indexOfFirst { it.key == keepKey } else -1
+                val bySig = if (byKey >= 0) byKey else items.indexOfFirst { it.signature == keepSig }
+                if (bySig >= 0) bySig else liveIndex.coerceIn(0, items.size - 1)
+            }
+        }
+
+        val top = items.getOrNull(liveIndex)
+        val prev = lastLiveItem
+        if (top?.signature != prev?.signature) {
+            if (top == null) {
+                log.i("实时通知：岛退出承载（当前无实时通知）")
+            } else {
+                log.i(
+                    "实时通知：岛承载 ${liveIndex + 1}/${items.size} ${top.group} / ${top.pkg} " +
+                        "core=\"${top.spec.core}\" line2=\"${top.spec.line2}\" " +
+                        "（共 ${items.size} 条候选）"
+                )
+            }
+        }
+        lastLiveItem = top
+
+        // ============ 不重复显示同一张卡 ============
+        //
+        // 岛已经在锁屏上把「沿立冬路直行」摆出来了，锁屏通知区再摆一张一样的卡
+        // 就是双重信息。所以把**承载这一条的行**设成 INVISIBLE。
+        //
+        // 为什么可以这么干：SystemUI 自己收起的通知行本来就是 INVISIBLE
+        // （见通知小岛采集那里的注释），这是它的原生状态，不是我们发明的。
+        // 而且每次扫描都会重新断言一次，被系统改回 VISIBLE 也会在 1.2s 内纠正。
+        //
+        // 只在"锁屏正被看着"的时候压制 —— 一旦下拉通知栏 / 解锁 / 息屏，
+        // 立刻恢复，绝不把通知永久弄没（这个项目在音乐锁屏上踩过一次）。
+        //
+        // 还必须保证"岛此刻真的在显示这一条"：媒体在播时岛被音乐占着，
+        // 此时若仍把导航卡压成 INVISIBLE，就变成"卡没了、岛也没显示"，
+        // 比重复显示更糟。所以媒体占岛时一律还原。
+        applyLiveRowSuppression(top, !mediaOnIsland && liveSuppressAllowed())
+    }
+
+    /**
+     * 现在能不能把「岛正在显示的那条通知」从锁屏上藏掉。
+     *
+     * 只有当锁屏正被看着时才算数 —— 下拉通知栏 / 解锁 / 息屏一律还原，
+     * 绝不把通知永久弄没（这个项目在音乐锁屏上踩过一次）。
+     */
+    private fun liveSuppressAllowed(): Boolean {
+        val shadeUp = runCatching { currentOverlayState()?.shadeShowing }.getOrNull() == true
+        return keyguardShowing && !dozingDebounced && !shadeUp &&
+            island?.visibility == View.VISIBLE && musicLock == null
+    }
+
+    /**
+     * 把一条实时通知铺到岛上（收起态图标+主行+右侧量，展开态 lead/core/line2）。
+     *
+     * 抽出来是因为它有两个调用者：轮询刷新（内容随时间变）和左右滑动切换。
+     * 两边必须完全一致，否则"滑过去"和"自己刷新"会出现排版差异。
+     */
+    private fun bindLive(view: IslandView, live: com.example.livenotification.island.live.LiveFeed.Item) {
+        val spec = live.spec
+        val icon = liveIconFor(live)
+        // 收起态：应用图标（高德/滴滴/美团）+ 主行 + 右侧量（「112m」）
+        view.setChipDrawable(icon)
+        view.setCollapsedText(
+            spec.core.ifBlank { spec.lead },
+            spec.time.ifBlank { spec.leadSub }
+        )
+        // 右端页码「1/2」：只有多条时才出现，点它切下一条
+        view.setLivePager(liveIndex, liveItems.size)
+        // 展开态：lead（来源）+ core（主行）+ line2（路名/详情）
+        view.setLiveContent(
+            lead = listOf(spec.lead, spec.leadSub)
+                .filter { it.isNotBlank() }
+                .joinToString(" · "),
+            core = spec.core.ifBlank { spec.lead },
+            line2 = spec.line2.ifBlank { spec.line3 },
+            accent = spec.accent,
+            icon = icon
+        )
+    }
+
+    /**
+     * 切换实时通知（点击页码时 dir=+1）。
+     *
+     * 循环翻页：最后一条再点回到第一条，2 条时也能来回切。
+     *
+     * 为什么不是左右滑动：左滑会触发锁屏微件界面、右滑容易踩到屏下指纹，
+     * 这两个手势本来就被系统占着，我们抢不过也不该抢。
+     */
+    private fun switchLiveItem(dir: Int) {
+        val view = island ?: return
+        val items = liveItems
+        if (items.isEmpty()) return
+        if (items.size == 1) {
+            log.i("实时通知：只有 1 条，没有可切换的内容")
+            return
+        }
+        liveIndex = ((liveIndex + dir) % items.size + items.size) % items.size
+        val item = items[liveIndex]
+        lastLiveItem = item
+        bindLive(view, item)
+        // 只重排内容，不动几何：岛的尺寸由配置决定，切换的只是文字长度。
+        // 刻意不调 applyConstraints —— 那里有"3000ms 内 151 次调用就熔断"的保护，
+        // 用户快速连滑时不该去碰布局参数。
+        view.requestLayout()
+        // 锁屏上该隐藏的也要换成新的一条：否则岛显示快递、藏着的却是导航
+        val suppress = island?.state == IslandView.STATE_LIVE && liveSuppressAllowed()
+        applyLiveRowSuppression(item, suppress)
+        log.i(
+            "实时通知：切换 -> ${liveIndex + 1}/${items.size} " +
+                "${item.group} core=\"${item.spec.core}\""
+        )
+    }
+
+    /** 当前被我们临时压成 INVISIBLE 的通知行（用于精确还原） */
+    private var liveHiddenRow: View? = null
+
+    /** 压制前那行是不是本来就可见（本来就 INVISIBLE 的行恢复时也保持 INVISIBLE） */
+    private var liveHiddenRowWasVisible = false
+
+    /**
+     * 压制/还原「岛正在承载的那条通知」的锁屏行。
+     *
+     * @param allowed false 时一律还原 —— 调用方负责判断锁屏是否正被看着。
+     */
+    private fun applyLiveRowSuppression(item: com.example.livenotification.island.live.LiveFeed.Item?, allowed: Boolean) {
+        val want = if (allowed) item?.row else null
+        if (liveHiddenRow === want) {
+            // 同一行：重新断言一次（系统可能在刷新通知时把它改回 VISIBLE）
+            if (want != null) runCatching { want.visibility = View.INVISIBLE }
+            return
+        }
+        liveHiddenRow?.let { old ->
+            runCatching {
+                old.visibility = if (liveHiddenRowWasVisible) View.VISIBLE else View.INVISIBLE
+            }
+        }
+        liveHiddenRow = null
+        if (want != null) {
+            liveHiddenRowWasVisible =
+                runCatching { want.visibility == View.VISIBLE }.getOrDefault(false)
+            runCatching { want.visibility = View.INVISIBLE }
+            liveHiddenRow = want
+            log.i("实时通知：锁屏上隐藏重复的通知行（岛已在显示同一内容）")
+        }
+    }
+
+    /** 退出承载（关开关/进音乐/岛卸载）时把行还原，别留一个看不见的通知 */
+    private fun releaseLiveRowSuppression() {
+        val old = liveHiddenRow ?: return
+        runCatching {
+            old.visibility = if (liveHiddenRowWasVisible) View.VISIBLE else View.INVISIBLE
+        }
+        liveHiddenRow = null
+    }
+
     private fun collectNotifications(anchor: View): String {
         val stack = notificationStack(anchor)
         if (stack == null) {
@@ -1338,6 +1740,20 @@ class IslandController(
     private fun loadIcon(icon: android.graphics.drawable.Icon): android.graphics.drawable.Drawable? =
         runCatching { icon.loadDrawable(context) }.getOrNull()
 
+    /** 岛的实时通知图标缓存：同一条通知每秒重绘不该每秒重新解码一次 Drawable */
+    private var liveIconKey: String? = null
+    private var liveIconCache: android.graphics.drawable.Drawable? = null
+
+    private fun liveIconFor(
+        item: com.example.livenotification.island.live.LiveFeed.Item
+    ): android.graphics.drawable.Drawable? {
+        if (liveIconKey == item.key) return liveIconCache
+        val d = item.smallIcon?.let { loadIcon(it) }
+        liveIconKey = item.key
+        liveIconCache = d
+        return d
+    }
+
     private fun appLabel(pkg: String): String = runCatching {
         val pm = context.packageManager
         pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
@@ -1394,6 +1810,16 @@ class IslandController(
         if (dozing && desiredForm == FORM_MUSIC) {
             log.mark("息屏：期望形态仍是音乐锁屏 -> 保持压制通知（不还原，避免亮屏闪现）")
         } else {
+            // ============ 形态必须跟着退出（真机事故）============
+            //
+            // 这里以前只把 musicLock 清成 null，却把 desiredForm 留在 FORM_MUSIC。
+            // 于是 musicLockSuppressionActive() 永远返回 true —— 锁屏上的
+            // 通知栈和媒体控件被 setter 永久吞掉"变可见"的写入，
+            // 用户看到的就是「锁屏加载不出来、只剩手势条」（音乐锁屏用过一次之后必现）。
+            if (desiredForm == FORM_MUSIC) {
+                desiredForm = FORM_SMALL
+                log.mark("退出音乐锁屏形态：desiredForm 已复位")
+            }
             restoreKeyguardNotifications()
         }
     }
@@ -1402,6 +1828,8 @@ class IslandController(
     private fun hideMusicLock() {
         val v = musicLock ?: return
         musicLock = null
+        // 形态跟着退出：留在 FORM_MUSIC 会让锁屏通知/媒体控件被永久压制（真机事故）
+        desiredForm = FORM_SMALL
 
         // ============ 还原系统时钟/日期/充电提示（真机 bug）============
         //
@@ -1526,7 +1954,10 @@ class IslandController(
         desiredForm = if (expanded) FORM_MEDIUM else FORM_SMALL
 
         // 内容切换与淡入由视图自己处理（setExpanded 只动可见性与 alpha）
-        view.setExpanded(expanded && view.state == IslandView.STATE_MEDIA)
+        view.setExpanded(
+            expanded &&
+                (view.state == IslandView.STATE_MEDIA || view.state == IslandView.STATE_LIVE)
+        )
 
         // ============ 底部锚点必须**钉死**（用户反馈"中岛往下滑、底边不该动"）============
         //
@@ -1546,6 +1977,51 @@ class IslandController(
         }
         val anchor = stableBottomAnchor
         morphBottomAnchor = anchor
+
+        // ============ 窄岛模式的变形终点（2026-10-30）============
+        //
+        // 底部窄岛收起态在屏幕底部，而中岛要回到经典位置 —— 变形动画必须
+        // 同时插值 top，否则经典锚点的「anchor - h」会在展开第一帧把岛
+        // 瞬移到屏幕上方（从屏底直接跳到时钟下方）。
+        //
+        //  经典模式：维持旧行为，每帧 top = anchor - h（底边钉死）；
+        //  窄岛模式：top 从当前值线性插值到终点
+        //    · 展开 → 经典位置（topForBottomAnchor(anchor, expandedH)）
+        //    · 收起 → 窄岛位置（屏底上方 bottomCenterDp 处居中）
+        val bottomMode = cfg.positionMode == IslandConfig.POSITION_BOTTOM_CENTER
+        val lpNow = view.layoutParams as? FrameLayout.LayoutParams
+        val startTop = lpNow?.topMargin?.takeIf { it > 0 } ?: view.top
+        val bottomCollapsedTop =
+            ph - dp(cfg.bottomCenterDp) - collapsedH / 2
+        val endTop = if (bottomMode) {
+            if (expanded) LayoutMath.topForBottomAnchor(anchor, expandedH)
+            else bottomCollapsedTop
+        } else -1 // 经典模式不走插值，用 anchor - h 逐帧算
+
+        // ============ 一阶段变形：宽度与高度同时插值（2026-10-30 用户要求） ============
+        //
+        // 旧行为：窄岛展开时先"保持宽度向上长高"，落位后 applyConstraints
+        // 才把宽度换到经典值 —— 两阶段、有肉眼可见的第二跳。
+        // 现在：动画里同时插值宽度，窄岛↔中岛一镜到底。
+        //   · 展开：窄岛宽度 → 经典中岛宽度（liveWidthPercent / maxWidthDp 封顶）
+        //   · 收起：经典宽度 → 窄岛宽度（bottomWidthPercent / 64% 封顶）
+        // 经典模式宽度两种形态本来就一致，起点即终点，动画无宽度变化。
+        val cw = if (container.width > 0) container.width
+        else context.resources.displayMetrics.widthPixels
+        val startWidth = lpNow?.width ?: view.width
+        val endWidth = if (bottomMode) {
+            if (expanded) {
+                minOf(
+                    (cw * liveWidthPercent / 100f).toInt(),
+                    dp(cfg.maxWidthDp)
+                ).coerceAtLeast(dp(120))
+            } else {
+                minOf(
+                    cw * cfg.bottomWidthPercent / 100,
+                    cw * 64 / 100
+                ).coerceAtLeast(dp(120))
+            }
+        } else startWidth
 
         val from = view.height.takeIf { it > 0 } ?: if (expanded) collapsedH else expandedH
         val to = if (expanded) expandedH else collapsedH
@@ -1568,7 +2044,10 @@ class IslandController(
             val lp = view.layoutParams as? FrameLayout.LayoutParams
             if (lp != null) {
                 // 同样要用"确定性 top"：只写 topMargin 会被 bottom+bias 约束求解覆盖
-                ClConstraints.applyDeterministicTop(lp, lp.width, to, (anchor - to).coerceAtLeast(0))
+                val instantTop = if (endTop >= 0) endTop else (anchor - to).coerceAtLeast(0)
+                val instantW = if (bottomMode) endWidth else lp.width
+                ClConstraints.applyDeterministicTop(lp, instantW, to, instantTop)
+                lp.leftMargin = LayoutMath.centeredLeftMargin(cw, instantW)
                 view.layoutParams = lp
             }
             lastSignature = null
@@ -1603,15 +2082,31 @@ class IslandController(
                 //
                 // applyDeterministicTop 会解掉 bottom 约束、清零 bias，
                 // 让位置**只由 topMargin 决定**（ClHelper 里对此有真机结论记录）。
+                val frameTop = if (endTop >= 0) {
+                    // 窄岛模式：top 随动画进度线性插值（滑到经典位置/窄岛位置）
+                    val frac = anim.animatedFraction.coerceIn(0f, 1f)
+                    (startTop + (endTop - startTop) * frac).toInt()
+                } else {
+                    // 经典模式：底边钉死在 anchor，top = anchor - h
+                    (anchor - h).coerceAtLeast(0)
+                }
+                // 一阶段变形：宽度也同步插值（窄岛↔中岛宽度差大，必须一起动）
+                val frameWidth = if (endWidth != startWidth) {
+                    val frac = anim.animatedFraction.coerceIn(0f, 1f)
+                    (startWidth + (endWidth - startWidth) * frac).toInt()
+                } else startWidth
                 ClConstraints.applyDeterministicTop(
-                    lp, lp.width, h, (anchor - h).coerceAtLeast(0)
+                    lp, frameWidth, h, frameTop
                 )
+                // 宽度变化后重新水平居中（applyDeterministicTop 只管纵向）
+                lp.leftMargin = LayoutMath.centeredLeftMargin(cw, frameWidth)
                 view.layoutParams = lp
                 // 自检：底边是否真的钉在 anchor 上（真机可用日志核对）
                 if (morphFrameLog < 3) {
                     morphFrameLog++
                     log.i(
-                        "morph自检：h=$h top=${lp.topMargin} 底边=${lp.topMargin + h} " +
+                        "morph自检：h=$h w=$frameWidth top=${lp.topMargin} " +
+                            "底边=${lp.topMargin + h} " +
                             "anchor=$anchor 偏差=${lp.topMargin + h - anchor}"
                     )
                 }
@@ -1798,6 +2293,199 @@ class IslandController(
 
     fun isAttached(): Boolean = island?.parent != null
 
+    // ==================================================================
+    // chip 展开卡改造（横向卡片样式）
+    // ==================================================================
+    //
+    // 点状态栏音乐 chip 展开的通知卡是 promoted-ongoing 模板（普通 View）。
+    // SystemUiHook 的全局 View attach hook 把疑似 chip 行交到这里；
+    // 确认后启动 ticker：幂等改造 + 用 MediaRepository 的快照刷新内容。
+
+    private var chipRowRef: java.lang.ref.WeakReference<View>? = null
+
+    /**
+     * 候选 row 列表。
+     *
+     * A17 的进度模板只在**展开那一刻**才被 inflate 出来（折叠态音乐模板 tag="media"），
+     * 而 row attach 发生在折叠态，所以不能在 attach 时就要求「已经是 chip 行」——
+     * 那样永远认不出来。这里改成：任何 [ExpandableNotificationRow] attach 都登记为候选，
+     * ticker 每 700ms 复查一次，模板一出现就改造。
+     */
+    private val chipRows = ArrayList<java.lang.ref.WeakReference<View>>(4)
+
+    /** chip 卡 ticker 是否在跑 */
+    private var chipTickerRunning = false
+
+    private val chipTicker = object : Runnable {
+        override fun run() {
+            // 息屏（AOD）时全部停手：锁屏/AOD 的媒体控件与通知栏共用同一模板
+            // 实例，息屏期间注入/全窗口扫描会搅乱 keyguard 布局、拖慢 udfps
+            // 指纹响应。只保持 ticker 存活，亮屏后恢复工作。
+            if (!isInteractive()) {
+                handler.postDelayed(this, 700L)
+                return
+            }
+            // 样式参数每 tick 对齐一次：用户改完设置（设置界面推快照）后，
+            // 下一次 tick 就会重绘展开卡，不用退出再进。
+            runCatching {
+                val c = readConfig()
+                com.example.livenotification.island.ui.ChipCardRestyler.setStyle(
+                    c.chipCornerDp, c.chipTitleSp, c.chipDark
+                )
+            }
+            var alive = 0
+            var hit = false
+            val it = chipRows.iterator()
+            while (it.hasNext()) {
+                val row = it.next().get()
+                if (row == null || !row.isAttachedToWindow) {
+                    it.remove()
+                    continue
+                }
+                alive++
+                try {
+                    if (com.example.livenotification.island.ui.ChipCardRestyler.isChipRow(row)) {
+                        hit = true
+                        com.example.livenotification.island.ui.ChipCardRestyler.ensure(
+                            row, chipActions, log
+                        )
+                    }
+                } catch (t: Throwable) {
+                    log.e("chip 卡 ticker 异常", t)
+                }
+            }
+            // 兜底：A17 的 SharedNotificationContainer 会把模板视图从原 row 下
+            // 摘走挂到别的宿主（复用/换槽位），候选 row 的子树里可能已经没有
+            // progress 模板。这时从任意候选行的根视图把整个窗口扫一遍——
+            // ensure 幂等，找到哪棵树算哪棵。
+            if (!hit && alive > 0) {
+                val root = chipRows.firstNotNullOfOrNull { it.get()?.rootView }
+                if (root != null) {
+                    try {
+                        if (com.example.livenotification.island.ui.ChipCardRestyler.isChipRow(root)) {
+                            hit = true
+                            com.example.livenotification.island.ui.ChipCardRestyler.ensure(
+                                root, chipActions, log
+                            )
+                        }
+                    } catch (t: Throwable) {
+                        log.e("chip 卡全窗口扫描异常", t)
+                    }
+                }
+            }
+            if (hit) {
+                media.poll()?.let {
+                    com.example.livenotification.island.ui.ChipCardRestyler.update(it)
+                }
+            }
+            if (alive == 0) {
+                chipTickerRunning = false
+                log.i("chip 候选行已全部离开窗口，ticker 停止")
+                return
+            }
+            handler.postDelayed(this, 700L)
+        }
+    }
+
+    private val chipActions = object :
+        com.example.livenotification.island.ui.ChipCardRestyler.MediaActions {
+        override fun previous() = media.previous()
+        override fun toggle() = media.toggle()
+        override fun next() = media.next()
+    }
+
+    private fun isInteractive(): Boolean = try {
+        (context.getSystemService(android.content.Context.POWER_SERVICE)
+            as android.os.PowerManager).isInteractive
+    } catch (_: Throwable) {
+        true
+    }
+
+    /** 全局 View attach hook 调用：疑似 chip 通知行（先登记，展开后再判定） */
+    fun onMaybeChipRow(view: View) {
+        if (!isMainProcessGate()) return
+        handler.post {
+            try {
+                com.example.livenotification.island.ui.ChipCardRestyler.resolveIds(context)
+                // 去重
+                val exists = chipRows.any { it.get() === view }
+                if (!exists) {
+                    if (chipRows.size >= 8) chipRows.removeAt(0)
+                    chipRows.add(java.lang.ref.WeakReference(view))
+                }
+                chipRowRef = java.lang.ref.WeakReference(view)
+                if (com.example.livenotification.island.ui.ChipCardRestyler.isChipRow(view)) {
+                    com.example.livenotification.island.ui.ChipCardRestyler.ensure(
+                        view, chipActions, log
+                    )
+                }
+                if (!chipTickerRunning) {
+                    chipTickerRunning = true
+                    handler.post(chipTicker)
+                    log.mark(
+                        "${HookIds.tag(HookIds.CHIP_VIEW_TEMPLATE_MUTATE)} " +
+                            "chip 卡：已登记候选行并启动改造 ticker（展开后生效）"
+                    )
+                }
+            } catch (t: Throwable) {
+                log.e("chip 行识别异常", t)
+            }
+        }
+    }
+
+    private fun isMainProcessGate(): Boolean = true
+
+    // ------------------------------------------------------------------
+    // 调试：dump shade 窗口视图树（adb 广播触发，定位"chip 展开卡"用）
+    // ------------------------------------------------------------------
+
+    /**
+     * 把 NotificationShade 窗口的完整视图树打进日志。
+     *
+     * 触发方式：adb shell am broadcast -a com.example.livenotification.DEBUG_DUMP
+     * 用于确认"点状态栏音乐 chip 展开的卡片"到底由哪些视图组成
+     * （真机已证实：展开时没有新增窗口，卡在 shade 窗口里）。
+     * 确认结构后这个调试入口可以删掉。
+     */
+    fun dumpShadeTree() {
+        val anchor = island ?: run { log.w("dumpShade: 岛未挂载，无法定位 shade 窗口"); return }
+        val shade = findShadeWindow(anchor) ?: run {
+            log.w("dumpShade: 找不到 shade 窗口宿主")
+            return
+        }
+        dumpLines = 0
+        log.mark("===== Shade 视图树 dump 开始（host=${shade.javaClass.name}）=====")
+        dumpTree(shade, 0)
+        log.mark("===== Shade 视图树 dump 结束（$dumpLines 行）=====")
+    }
+
+    private var dumpLines = 0
+
+    private fun dumpTree(v: View, depth: Int) {
+        if (depth > 24 || dumpLines > 900) return
+        val sb = StringBuilder()
+        repeat(depth) { sb.append("  ") }
+        sb.append(v.javaClass.name)
+        if (v.id != View.NO_ID) {
+            runCatching { sb.append(" id=").append(v.resources.getResourceEntryName(v.id)) }
+        }
+        sb.append(" [l=").append(v.left).append(" t=").append(v.top)
+            .append(" w=").append(v.width).append(" h=").append(v.height)
+            .append(" vis=").append(v.visibility).append("]")
+        (v as? android.widget.TextView)?.let {
+            val t = it.text?.toString()
+            if (!t.isNullOrBlank()) sb.append(" text=\"").append(t.take(50)).append("\"")
+        }
+        (v as? android.widget.ImageView)?.let {
+            if (it.drawable != null) sb.append(" drawable≠null")
+        }
+        log.i(sb.toString())
+        dumpLines++
+        (v as? ViewGroup)?.let { g ->
+            for (i in 0 until g.childCount) dumpTree(g.getChildAt(i), depth + 1)
+        }
+    }
+
     fun currentView(): IslandView? = island
 
     // ------------------------------------------------------------------
@@ -1952,7 +2640,19 @@ class IslandController(
         val debugAlwaysShow: Boolean,
         val dragEnabled: Boolean,
         /** 音乐锁屏样式：0=当前（铺满封面）1=One UI（独立卡片 + 粗进度条 + 纯图标控制） */
-        val musicStyle: Int
+        val musicStyle: Int,
+        /** 位置模式：0=经典（bias 控制）1=底部窄岛（手电筒/相机一排中间） */
+        val positionMode: Int,
+        val bottomWidthPercent: Int,
+        val bottomCenterDp: Int,
+        /** 是否让锁屏岛承载实时通知（导航/快递/取件码/行程/手电筒） */
+        val liveEnabled: Boolean,
+        /** 多条实时通知同时活跃时的显示顺序（组 id 列表，用户可在优先级页调整） */
+        val liveOrder: List<String>,
+        /** 状态芯片展开卡：圆角 / 标题字号 / 底色暗度（用户可调） */
+        val chipCornerDp: Int,
+        val chipTitleSp: Int,
+        val chipDark: Int
     )
 
     /**
@@ -2032,7 +2732,22 @@ class IslandController(
                 IslandConfig.KEY_DEBUG_ALWAYS_SHOW, IslandConfig.DEF_DEBUG_ALWAYS_SHOW
             ),
             dragEnabled = bool(IslandConfig.KEY_DRAG_ENABLED, IslandConfig.DEF_DRAG_ENABLED),
-            musicStyle = int(IslandConfig.KEY_MUSIC_STYLE, IslandConfig.DEF_MUSIC_STYLE)
+            musicStyle = int(IslandConfig.KEY_MUSIC_STYLE, IslandConfig.DEF_MUSIC_STYLE),
+            positionMode = int(IslandConfig.KEY_POSITION_MODE, IslandConfig.DEF_POSITION_MODE),
+            bottomWidthPercent = IslandConfig.clampPercent(
+                int(IslandConfig.KEY_BOTTOM_WIDTH_PERCENT, IslandConfig.DEF_BOTTOM_WIDTH_PERCENT)
+            ),
+            bottomCenterDp = int(IslandConfig.KEY_BOTTOM_CENTER_DP, IslandConfig.DEF_BOTTOM_CENTER_DP),
+            liveEnabled = bool(IslandConfig.KEY_LIVE_ENABLED, IslandConfig.DEF_LIVE_ENABLED),
+            liveOrder = com.example.livenotification.island.live.LiveFeed.parseOrder(
+                if (snap.containsKey(IslandConfig.KEY_LIVE_ORDER)) snap[IslandConfig.KEY_LIVE_ORDER]
+                else ConfigStore.getString(
+                    context, IslandConfig.KEY_LIVE_ORDER, IslandConfig.DEF_LIVE_ORDER
+                )
+            ),
+            chipCornerDp = int(IslandConfig.KEY_CHIP_CORNER_DP, IslandConfig.DEF_CHIP_CORNER_DP),
+            chipTitleSp = int(IslandConfig.KEY_CHIP_TITLE_SP, IslandConfig.DEF_CHIP_TITLE_SP),
+            chipDark = int(IslandConfig.KEY_CHIP_DARK, IslandConfig.DEF_CHIP_DARK)
         )
     }
 
@@ -2197,11 +2912,6 @@ class IslandController(
             }
             val biasPercent = liveBiasPercent
 
-            val targetWidth = minOf(
-                (container.width * liveWidthPercent / 100f).toInt(),
-                dp(cfg.maxWidthDp)
-            ).coerceAtLeast(dp(120))
-
             val heightPx = dp(cfg.heightDp)
             val expandedPx = dp(cfg.expandedHeightDp)
             val cornerPx = if (cfg.cornerDp < 0) -1 else dp(cfg.cornerDp)
@@ -2218,6 +2928,17 @@ class IslandController(
 
             val effectiveHeight = if (morphExpanded) expandedPx else heightPx
 
+            // ============ 位置模式分支（锁屏岛大改②） ============
+            //  经典模式：底部锚点由 bias 决定，宽度/位置由 live 值（含拖动）控制；
+            //  底部窄岛：忽略 bias/拖动，中心锚在「手电筒/相机一排」的按钮中心
+            //  高度上（bottomCenterDp，真机标定），宽度用独立的 bottomWidthPercent。
+            //
+            //  2026-10-30 修正：底部窄岛的**收起态**才走窄岛布局；
+            //  展开（中岛）一律回到经典位置 + 经典宽度 —— 窄岛宽度上限装不下
+            //  chip 卡的五键控制行（276dp 起步），且用户要求中岛位置不变。
+            val bottomMode = cfg.positionMode == IslandConfig.POSITION_BOTTOM_CENTER
+            val useBottomLayout = bottomMode && !morphExpanded
+
             // ============ 位置算术走 LayoutMath（有单元测试覆盖） ============
             //
             // 底部锚点 = 收起态底边（由用户设定的 bias 决定），变形时保持不变。
@@ -2229,10 +2950,25 @@ class IslandController(
             val bottomAnchor = LayoutMath.bottomAnchorForBias(
                 container.height, heightPx, effectiveBias
             )
-            val targetTop = LayoutMath.topForBottomAnchor(bottomAnchor, effectiveHeight)
+            val targetTop = if (useBottomLayout) {
+                // 窄岛中心 = 屏底上方 bottomCenterDp 处，与快捷按钮同一排
+                container.height - dp(cfg.bottomCenterDp) - effectiveHeight / 2
+            } else {
+                LayoutMath.topForBottomAnchor(bottomAnchor, effectiveHeight)
+            }
+
+            val effWidthPercent = if (useBottomLayout) cfg.bottomWidthPercent else liveWidthPercent
+            val targetWidth = minOf(
+                (container.width * effWidthPercent / 100f).toInt(),
+                if (useBottomLayout) container.width * 64 / 100 else dp(cfg.maxWidthDp)
+            ).coerceAtLeast(dp(120))
+
+            // 窄岛模式开关同步给视图：按钮取舍（只留播放/暂停）+ 指纹热区放行
+            view.setBottomLayoutMode(useBottomLayout)
 
             val signature =
-                "w=$targetWidth;h=$effectiveHeight;t=$targetTop;cw=${container.width};ch=${container.height}"
+                "m=${cfg.positionMode};w=$targetWidth;h=$effectiveHeight;t=$targetTop;" +
+                    "cw=${container.width};ch=${container.height}"
 
             // ============ 幂等短路必须放在最前面（真机教训） ============
             //
@@ -2251,7 +2987,7 @@ class IslandController(
 
             view.applyStyle(heightPx, cornerPx, expandedPx)
             view.setBiasFraction(effectiveBias)
-            view.setWidthPercent(liveWidthPercent)
+            view.setWidthPercent(effWidthPercent)
 
             // ============ 位置：纯 FrameLayout 边距，不涉及任何约束 ============
             //
@@ -2320,13 +3056,26 @@ class IslandController(
     private fun configureIsland(view: IslandView) {
         view.setDragEnabled(readConfig().dragEnabled)
 
+        // 点击页码切下一条实时通知。
+        // 为什么不是左右滑动：实测左滑会触发锁屏微件、右滑误触屏下指纹，
+        // 系统本身就在抢这两个手势。点击页码既不会打架，也不会踩指纹热区。
+        view.onLiveNext = { switchLiveItem(1) }
+
         view.setOnClickListener {
-            if (view.state != IslandView.STATE_MEDIA) return@setOnClickListener
             // ============ 形态链：小岛 → 中岛 → 音乐锁屏 ============
             //
             //   · 小岛：点击 **或** 按住向上拖 → 中岛
             //   · 中岛：点击 → 全屏音乐锁屏
             //   · 回退只能按住向下拖（中岛→小岛、音乐锁屏→中岛）
+            //
+            // 实时通知（STATE_LIVE）只到"中岛"这一层就打住：
+            // 它没有全屏形态，第二次点击收回小岛（纯展示型内容，
+            // 没有可深入的页面，收回去比"什么都不发生"更符合直觉）。
+            if (view.state == IslandView.STATE_LIVE) {
+                setMorphExpanded(!morphExpanded)
+                return@setOnClickListener
+            }
+            if (view.state != IslandView.STATE_MEDIA) return@setOnClickListener
             if (!morphExpanded) {
                 setMorphExpanded(true)
             } else {
@@ -2484,6 +3233,22 @@ class IslandController(
                 hideMusicLockImmediately()
             }
         }
+
+        // ============ 形态兜底复位（真机事故）============
+        //
+        // FORM_MUSIC 会打开「锁屏通知 / 媒体控件全压制」的开关。它一旦在离开锁屏后残留，
+        // 锁屏上就再也看不到通知和媒体控件 —— 用户主观感受就是「锁屏加载不出来、只剩手势条」。
+        //
+        // 上面 hideMusicLockImmediately 里的复位覆盖不到所有路径：
+        // musicLock 已经是 null 时它第一行就 return 了，复位代码根本执行不到。
+        // 所以这里补一道最终保险：**真正解锁**（不是息屏）就把期望形态一律回 FORM_SMALL。
+        //
+        // 刻意排除 dozing：息屏时 keyguardShowing 也会报 false，
+        // 若在这里复位就破坏了「息屏保持压制、亮屏不闪现」的设计。
+        if (!keyguardShowing && !dozing && desiredForm == FORM_MUSIC) {
+            desiredForm = FORM_SMALL
+            log.mark("解锁：desiredForm 兜底复位为 FORM_SMALL（避免锁屏通知被永久压制）")
+        }
         val cfg = readConfig()
 
         // 读一次覆盖层状态（微件 / 通知栏 / 密码界面）。
@@ -2509,6 +3274,12 @@ class IslandController(
             // 岛画在上面既费电又容易烧屏，用户要求 AOD 里不出现岛。
             // 所以这里直接判 false，配置项保留只为兼容旧配置文件。
             dozingDebounced -> false
+            // ============ AOD 兜底门禁（真机 2026-10-30） ============
+            // PixelOS 17 上 doze 钩子经常拿不到状态（CentralSurfaces 未就绪被暂缓），
+            // 息屏后 dozingDebounced 一直是 false，但 keyguardShowing 仍报 true →
+            // 岛在 AOD 里照样 VISIBLE，压在指纹操作区上方把指纹触摸拦掉，
+            // 还让音乐控件出现在 AOD。PowerManager.isInteractive 是最可靠的息屏信号。
+            !screenInteractive() -> false
             !keyguardShowing -> false
             keyguardOccluded -> false
             // ============ 锁屏之上的覆盖层：微件 / 通知栏 / 密码界面 ============
@@ -2532,7 +3303,8 @@ class IslandController(
         //   · 岛因覆盖层（微件/通知栏/密码界面）隐藏时，轮询必须继续，
         //     否则覆盖层一关闭就没人去重新检测 —— 岛再也回不来（同类死锁）。
         //   · 覆盖层检测本身就跑在轮询里（见 applyRenderPlan）。
-        val lockScreenActive = cfg.enabled && keyguardShowing && !dozingDebounced
+        val lockScreenActive = cfg.enabled && keyguardShowing && !dozingDebounced &&
+            screenInteractive()
         // 识别"锁屏重新出现"这一刻：只有此刻才按期望形态恢复，
         // 否则每次可见性重算都会重新触发一次展开/进入音乐锁屏（会打架）。
         val becameActive = lockScreenActive && !wasLockScreenActive
@@ -2544,6 +3316,13 @@ class IslandController(
                 // 换壁纸后系统会重新取色，这里重新解析一次主题/莫奈色（真机反馈"不跟着变色"）
                 runCatching { view.refreshThemeColors() }
                 restoreDesiredForm()
+                // 诊断：亮屏这一刻把视图树打一次（找媒体控件真实类名，压制策略要按它来）。
+                // 只在本进程第一次亮屏时打，避免每次亮屏都写一大段日志。
+                if (!dumpedWakeTree) {
+                    dumpedWakeTree = true
+                    val host = runCatching { findShadeWindow(view) }.getOrNull()
+                    if (host != null) handler.postDelayed({ dumpShadeTreeForDiagnosis(host) }, 350L)
+                }
             }
         } else {
             stopPolling()
@@ -2595,6 +3374,16 @@ class IslandController(
      */
     private fun hasSomethingToShow(): Boolean = lastHadContent
 
+    /**
+     * 屏幕是否点亮（含 AOD 息屏显示=false）。
+     * 刻意每次现查 PowerManager：isInteractive 是 SystemUI 进程内的本地状态，
+     * 开销可忽略，且不依赖任何可能拿不到的钩子（doze 钩子在这台 PixelOS 17 上时灵时不灵）。
+     */
+    private fun screenInteractive(): Boolean = runCatching {
+        (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+            ?.isInteractive ?: true
+    }.getOrDefault(true)
+
     // ------------------------------------------------------------------
     // 轮询控制
     // ------------------------------------------------------------------
@@ -2615,6 +3404,10 @@ class IslandController(
     }
 
     private fun stopPolling() {
+        // 停轮询时一定要把"被压制的通知行"还回去 —— 轮询停了就没人再做还原，
+        // 那一行会一直是 INVISIBLE（用户在锁屏上凭空少一条通知）。
+        runCatching { releaseLiveRowSuppression() }
+        lastLiveItem = null
         if (!polling) return
         polling = false
         handler.removeCallbacks(pollRunnable)
@@ -2645,6 +3438,7 @@ class IslandController(
     private fun applyContent(
         view: IslandView,
         snapshot: MediaSnapshot?,
+        live: com.example.livenotification.island.live.LiveFeed.Item?,
         chip: com.example.livenotification.island.media.StatusChip?,
         cfg: Cfg
     ): Boolean {
@@ -2662,6 +3456,17 @@ class IslandController(
                 view.setCover(snapshot.albumArt)
                 view.setPlaying(snapshot.playing)
                 syncMusicLock(snapshot)
+            }
+
+            live != null -> {
+                if (view.state != IslandView.STATE_LIVE) {
+                    view.state = IslandView.STATE_LIVE
+                    changed = true
+                    // 从音乐/状态切过来时，先把中岛的"展开"收回去 ——
+                    // 否则会带着音乐中岛的展开态和尺寸进入实时通知形态。
+                    if (morphExpanded) setMorphExpanded(false)
+                }
+                bindLive(view, live)
             }
 
             chip != null -> {
@@ -2984,6 +3789,8 @@ class IslandController(
     private fun hideSystemClockForMusic() {
         // 音乐锁屏期间把"系统往外显示"的写入冻结掉（幂等，只挂一次）
         installClockSetterHooks()
+        // 系统媒体控件（Compose 元素）走 State 压制，同样幂等
+        installKeyguardMediaSuppression()
         // ============ 缓存有效性：**绝不能看 isShown**（真机 bug 的根源）============
         //
         // v1.39.0 用户反馈"音乐锁屏上会显示天气信息"，真因就在这里：
@@ -3125,6 +3932,75 @@ class IslandController(
         installSetterHook("setVisibility", java.lang.Integer.TYPE)
     }
 
+    // ------------------------------------------------------------------
+    // 音乐锁屏期间压制**系统媒体控件**（A17 的锁屏媒体是 Compose 元素）
+    // ------------------------------------------------------------------
+
+    /**
+     * ============ 为什么不能像通知那样设 alpha（真机结构）============
+     *
+     * A17 的锁屏媒体控件不在 `MediaScrollView` 里，而是 Compose 元素：
+     *   `MediaElementProvider$MediaCarouselElement` → 读
+     *   `KeyguardMediaViewModel.isMediaVisible`（一个 SnapshotMutableState）决定画不画。
+     * 没有 View 可设 alpha/visibility，所以 View 层的压制（setter 冻结）对它是无效的。
+     *
+     * 做法：把那个 State 实例捞出来（构造 ViewModel 时读两个字段），
+     * 然后在它的 `getValue()` 上做身份判断 —— 只在"音乐锁屏期间"返回 false。
+     *
+     * 为什么是 getValue 而不是 getter：Compose 侧是
+     * `delegate.$internalState.getValue()` 直接读，没有 getter 可以挂。
+     *
+     * 代价：`getValue` 是 Compose 的热路径，所以判断顺序是
+     * 「一次对象身份比较 → 一次 volatile 布尔」，目标不等就立刻返回。
+     */
+    private fun installKeyguardMediaSuppression() {
+        if (mediaSuppressHookInstalled) return
+        mediaSuppressHookInstalled = true
+        val cl = javaClass.classLoader ?: return
+        runCatching {
+            val vmClass = Class.forName(
+                "com.android.systemui.keyguard.ui.viewmodel.KeyguardMediaViewModel", false, cl
+            )
+            de.robv.android.xposed.XposedBridge.hookAllConstructors(
+                vmClass,
+                object : de.robv.android.xposed.XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        runCatching {
+                            val f = vmClass.getDeclaredField("isMediaVisible\$delegate")
+                            f.isAccessible = true
+                            val delegate = f.get(param.thisObject) ?: return
+                            val sf = delegate.javaClass.getDeclaredField("\$internalState")
+                            sf.isAccessible = true
+                            mediaVisibleState = sf.get(delegate)
+                            log.mark("已捕获锁屏媒体可见性 State（音乐锁屏期间会被强制隐藏）")
+                        }.onFailure { log.w("读取媒体可见性 State 失败：${it.message}") }
+                    }
+                }
+            )
+            val stateClass = Class.forName(
+                "androidx.compose.runtime.ParcelableSnapshotMutableState", false, cl
+            )
+            de.robv.android.xposed.XposedBridge.hookAllMethods(
+                stateClass,
+                "getValue",
+                object : de.robv.android.xposed.XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val target = mediaVisibleState ?: return
+                        if (param.thisObject !== target) return
+                        if (!musicLockSuppressionActive()) return
+                        param.result = java.lang.Boolean.FALSE
+                    }
+                }
+            )
+            log.mark("已挂锁屏媒体压制（KeyguardMediaViewModel.isMediaVisible）")
+        }.onFailure { log.w("锁屏媒体压制挂载失败（不影响其他功能）：${it.message}") }
+    }
+
+    @Volatile
+    private var mediaVisibleState: Any? = null
+
+    private var mediaSuppressHookInstalled = false
+
     private fun installSetterHook(name: String, argType: Class<*>) {
         runCatching {
             de.robv.android.xposed.XposedBridge.hookAllMethods(
@@ -3132,13 +4008,17 @@ class IslandController(
                 name,
                 object : de.robv.android.xposed.XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        // 最热的路径：不在音乐锁屏就直接返回（一次 volatile 读）
-                        if (musicLock == null) return
+                        // 最热的路径：不在音乐锁屏（含"期望是音乐锁屏但视图刚被息屏收掉"的窗口期）
+                        // 就直接返回
+                        if (musicLock == null && desiredForm != FORM_MUSIC) return
+                        // AOD 期间一律不插手（理由同 isSuppressedByMusicLock）
+                        if (dozing || dozingDebounced) return
                         val v = param.thisObject as? android.view.View ?: return
-                        if (!clockOriginalVisibilities.containsKey(v) &&
-                            !dateOriginalVisibilities.containsKey(v) &&
-                            !indicationOriginalVisibilities.containsKey(v)
-                        ) return
+                        val tracked = clockOriginalVisibilities.containsKey(v) ||
+                            dateOriginalVisibilities.containsKey(v) ||
+                            indicationOriginalVisibilities.containsKey(v) ||
+                            isSuppressedByMusicLock(v)
+                        if (!tracked) return
                         val raw = param.args.getOrNull(0)
                         val wantsVisible = when (raw) {
                             is Int -> raw == android.view.View.VISIBLE
@@ -3377,6 +4257,14 @@ class IslandController(
 
         /** 遍历通知栈子树时的节点数上限（通知子树是几百级，兜住别做无界遍历） */
         private const val NOTIF_MAX_NODES = 260
+
+        /**
+         * 实时通知扫描间隔。
+         *
+         * 通知栈遍历 + 反射 + 读 extras 大约几毫秒，1.2s 一次足够跟上导航指令
+         * （高德横幅本身也是秒级刷新）。再快就是纯浪费锁屏上的 CPU。
+         */
+        private const val LIVE_SCAN_MS = 900L
 
         /** 可见性看门狗间隔 */
         private const val WATCHDOG_INTERVAL_MS = 2000L

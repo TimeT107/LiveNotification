@@ -10,6 +10,7 @@ import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.text.TextUtils
@@ -71,6 +72,27 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
     /** 小岛的上一首 / 下一首（参考图样式：**白底圆 + 深色图标**） */
     private val compactPrev = RoundedIconButton(context)
     private val compactNext = RoundedIconButton(context)
+
+    /**
+     * 实时通知的页码徽标（「1/2」）。
+     *
+     * ============ 为什么不用左右滑动 ============
+     *
+     * 用户实测：左滑非常容易触发锁屏微件界面、右滑容易误触指纹。
+     * 这不是手感问题，是系统本身就在抢这两个手势（锁屏左右滑切页面、
+     * 底部是屏下指纹）。我们抢不过，也不该抢。
+     *
+     * 所以换成**点击翻页**：只在有多条实时通知时出现在岛右侧，
+     * 点一下切到下一条。没有横向手势，就不会和系统打架，
+     * 也不影响指纹热区（点在徽标上，离中心很远）。
+     */
+    private val livePager = TextView(context)
+
+    /** 点击页码 → 切下一条；由控制器接管换内容 */
+    var onLiveNext: (() -> Unit)? = null
+
+    private var livePagerIndex = 0
+    private var livePagerTotal = 0
 
     /**
      * 小岛按钮的强调色来源：**专辑封面**优先，取不到才回退壁纸莫奈色。
@@ -167,6 +189,17 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
     private var compactPlaying = false
 
     // ---------- 中岛（展开态）----------
+    /**
+     * 封面之上的**整体压暗层**（均匀色）。
+     *
+     * 用户："中岛的封面太亮了需要一个暗色的遮罩"。
+     * 原来的 [artScrim] 只压下半部分（为了让封面观感保留），上半部分完全不压 ——
+     * 碰上浅色封面时整张卡片仍然发亮，读不出"这是深色卡片"。
+     * 这里再叠一层均匀暗色（约 22%），上半部分也压下去，与下半部的渐变叠成
+     * "整卡偏暗、底部更暗"的层次。
+     */
+    private val coverDim = View(context)
+
     /** 封面之上的渐变遮罩，保证左下角文字在亮色封面上也可读 */
     private val artScrim = View(context)
 
@@ -192,6 +225,22 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
 
     /** 中岛卡片本体（FrameLayout，便于叠放封面/遮罩/文字/控件） */
     private val expandedContent = FrameLayout(context)
+
+    // ------------------------------------------------------------------
+    // 实时通知承载（STATE_LIVE）
+    //
+    // 与音乐中岛**完全独立**的一套视图：音乐那套有封面/播放键/波浪进度，
+    // 实时通知（导航/快递/取件码/行程）没有封面也没有播放控制，
+    // 硬塞进音乐布局会出现"没有封面的播放器"，所以单独做一层。
+    // ------------------------------------------------------------------
+
+    /** 实时通知展开态：图标 + 三行文本 */
+    private val liveContent = FrameLayout(context)
+    private val liveIcon = ImageView(context)
+    private val liveIconBg = GradientDrawable()
+    private val liveLead = TextView(context)
+    private val liveCore = TextView(context)
+    private val liveLine2 = TextView(context)
 
     // ---------- 绘制 ----------
     private val backgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -256,6 +305,7 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
 
         buildCollapsed()
         buildExpanded()
+        buildLive()
         // state 的初值由字段默认值给出（STATE_IDLE），不在这里赋值：
         // 自定义 setter 会碰尚未初始化的子视图。
     }
@@ -291,25 +341,51 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
             LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(12) }
         )
 
+        // ============ 文字区：跑马灯 + 不挤掉按钮（2026-10-30 用户反馈）============
+        //
+        // 用户："窄岛上因为音乐名或歌手名太长显示不出来，而且会把暂停/播放按钮挤没"。
+        //
+        // 原因：title 是 weight=1（可压缩），而 subtitle 是 **WRAP_CONTENT**（不可压缩）。
+        // 歌手名一长，副标题就把整行撑爆，右侧三个圆钮被挤出可视区
+        // （LinearLayout 不会为固定宽度的子视图保留空间，超出部分直接被裁掉）。
+        //
+        // 两手一起改：
+        //   1. 文字区整体 weight=1 + minWidth=0，两个 TextView 都**按权重分宽度**，
+        //      任何长度都只能压缩自己，永远不可能挤到按钮；
+        //   2. 两个 TextView 都用 MARQUEE + selected=true —— 文字比自己的格子长时
+        //      自动跑马灯轮播，而不是被省略号吃掉（用户要求"太长可以让他轮着播"）。
         title.setTextColor(Color.WHITE)
         title.textSize = 12f
-        title.maxLines = 1
-        title.ellipsize = TextUtils.TruncateAt.END
-        content.addView(
-            title,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-
+        applyMarquee(title)
         subtitle.setTextColor(SECONDARY)
         subtitle.textSize = 11f
-        subtitle.maxLines = 1
-        subtitle.ellipsize = TextUtils.TruncateAt.END
+        applyMarquee(subtitle)
+
+        val textRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            // 关键：允许被压缩到 0（否则 weight 在极端长文本下仍可能溢出）
+            minimumWidth = 0
+            clipChildren = true
+        }
+        textRow.addView(
+            title,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { minimumWidth = 0 }
+        )
+        // ============ 副标题不再单独成一个 TextView（真机截图暴露的重叠）============
+        //
+        // 上一版让 title 和 subtitle **各自**跑马灯，结果两个滚动相位不同步，
+        // 视觉上互相压字 —— 截图里是「No Ko (l」和「」Jam」糊在一起。
+        //
+        // 现在合并成**一个** TextView：文字是「歌名 · 歌手」，中间那段用
+        // Spannable 调成次级色 + 略小字号（见 collapsedLabel）。
+        // 既只有一条滚动轨道，又保住了"歌名亮、歌手灰"的层次。
+        subtitle.visibility = View.GONE
         content.addView(
-            subtitle,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(8) }
+            textRow,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { minimumWidth = 0 }
         )
 
         // 频谱条保留但不再显示（用户要求把这一块换成圆形按钮）
@@ -345,6 +421,25 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
         content.addView(
             compactNext,
             LinearLayout.LayoutParams(dp(COMPACT_SIDE_DP), dp(COMPACT_SIDE_DP))
+        )
+
+        // 实时通知页码（「1/2」）：多条时出现，点一下切下一条。
+        // 放在最右侧、离岛中心（指纹热区）最远，点击不会误触指纹。
+        livePager.setTextColor(SECONDARY)
+        livePager.textSize = 10f
+        livePager.gravity = Gravity.CENTER
+        livePager.minWidth = dp(34)
+        livePager.minHeight = dp(28)
+        livePager.setPadding(dp(6), 0, dp(6), 0)
+        livePager.visibility = GONE
+        livePager.isClickable = true
+        livePager.setOnClickListener { onLiveNext?.invoke() }
+        content.addView(
+            livePager,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(6) }
         )
 
         // 建完就立刻上色（封面可能还没到，那时用莫奈色兜底）
@@ -396,10 +491,25 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
         //      45%  约 25% 黑
         //      100% 约 88% 黑（文字与控件所在区域）
         //    setColors(colors, offsets) 需要 API 29+，本项目 minSdk 33，安全。
+        //
+        // 2026-10-30 用户反馈"封面太亮"：再叠一层**均匀**暗色（coverDim），
+        // 并把渐变的起点从 25% 黑提到 30%、终点从 88% 提到 94%，
+        // 让上半部也不再是"原封面的亮度"。
+        coverDim.background = GradientDrawable().apply {
+            setColor(COVER_DIM)
+        }
+        expandedContent.addView(
+            coverDim,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
         artScrim.background = GradientDrawable().apply {
             orientation = GradientDrawable.Orientation.TOP_BOTTOM
             setColors(
-                intArrayOf(0x00000000, 0x40000000, 0xE0000000.toInt()),
+                intArrayOf(0x00000000, 0x4D000000, 0xF0000000.toInt()),
                 floatArrayOf(0f, 0.45f, 1f)
             )
         }
@@ -515,6 +625,79 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
         wavy.onSeekStart = { onSeekStart?.invoke() }
         wavy.onSeekMove = { f -> onSeekMove?.invoke(f) }
         wavy.onSeekEnd = { f -> onSeekEnd?.invoke(f) }
+    }
+
+    /**
+     * 实时通知层（STATE_LIVE）的展开布局。
+     *
+     * 结构：[应用图标] + 三行文本（lead / core / line2）。
+     * 刻意**不**复用音乐中岛的布局：那套是"封面铺底 + 播放三键 + 波浪进度"，
+     * 实时通知既没有封面也没有播放控制，套进去会变成一个空的播放器。
+     *
+     * 图标直接用通知自己的 smallIcon（高德/滴滴/美团），比自绘 glyph 更像系统原生。
+     */
+    private fun buildLive() {
+        liveContent.visibility = GONE
+        addView(
+            liveContent,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+        )
+
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(CARD_PADDING_DP), dp(12), dp(CARD_PADDING_DP), dp(12))
+        }
+
+        // 图标底板：业务强调色画的圆角方块，应用图标叠在上面
+        liveIconBg.cornerRadius = dp(12).toFloat()
+        liveIconBg.setColor(0x33FFFFFF)
+        liveIcon.scaleType = ImageView.ScaleType.FIT_CENTER
+        liveIcon.background = liveIconBg
+        liveIcon.setPadding(dp(7), dp(7), dp(7), dp(7))
+        val iconSize = dp(44)
+        row.addView(
+            liveIcon,
+            LinearLayout.LayoutParams(iconSize, iconSize).apply { marginEnd = dp(14) }
+        )
+
+        liveLead.apply {
+            textSize = 11f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(0xCCFFFFFF.toInt())
+        }
+        liveCore.apply {
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(Color.WHITE)
+        }
+        liveLine2.apply {
+            textSize = 13f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(0xB3FFFFFF.toInt())
+        }
+        val col = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(liveLead)
+            addView(liveCore)
+            addView(liveLine2)
+        }
+        row.addView(
+            col,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+
+        liveContent.addView(
+            row,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply { gravity = Gravity.CENTER_VERTICAL }
+        )
     }
 
     /**
@@ -634,6 +817,10 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
         }
 
     private fun applyState() {
+        // 换形态时把横滑的残留位移清掉：宁可瞬间归位，也不要带着偏移
+        // 进入音乐/状态形态（那时 content 的位置是给媒体排版用的）。
+        content.animate().cancel()
+        content.translationX = 0f
         when (state) {
             STATE_MEDIA -> {
                 dot.visibility = View.GONE
@@ -659,6 +846,23 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
                 expanded = false
             }
 
+            /**
+             * 实时通知。
+             *
+             * 与 STATUS 的区别只有一条：**允许展开**。
+             * STATUS（充电/耳机/闹钟）没有更多信息可给，展开只会有个空盒子，
+             * 所以那边强制 expanded=false；实时通知展开要看 lead/line2。
+             */
+            STATE_LIVE -> {
+                dot.visibility = View.GONE
+                chipIcon.visibility = View.VISIBLE
+                content.visibility = if (expanded) View.GONE else View.VISIBLE
+                liveContent.visibility = if (expanded) View.VISIBLE else GONE
+                expandedContent.visibility = GONE
+                bars.visibility = GONE
+                compactCover.visibility = GONE
+            }
+
             else -> {
                 dot.visibility = View.VISIBLE
                 chipIcon.visibility = View.GONE
@@ -669,6 +873,9 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
                 expanded = false
             }
         }
+        // 三个圆形按钮只在媒体形态显示 —— 修「非音乐也有暂停按钮」
+        applyCompactControls()
+        refreshLivePager()
         requestLayout()
     }
 
@@ -683,13 +890,59 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
         if (state == STATE_STATUS) chipIcon.visibility = VISIBLE
     }
 
+    /**
+     * 设置收起态左侧图标为任意 Drawable。
+     *
+     * 实时通知用通知自己的 smallIcon（高德/滴滴/美团的应用图标），
+     * 比自绘 glyph 更像系统原生，也不用为每种业务各画一条 path。
+     */
+    fun setChipDrawable(d: android.graphics.drawable.Drawable?) {
+        currentChipGlyph = 0
+        if (d == null) {
+            chipIcon.setImageDrawable(null)
+            chipIcon.visibility = GONE
+            return
+        }
+        chipIcon.setImageDrawable(d)
+        if (state == STATE_STATUS || state == STATE_LIVE) chipIcon.visibility = VISIBLE
+    }
+
+    /**
+     * 填充实时通知展开态。
+     *
+     * @param lead 顶部小字（「高德地图 · 导航」）
+     * @param core 主行（「沿立冬路直行」）
+     * @param line2 次行（「进入立冬路」）
+     * @param accent 业务强调色，用于图标底板
+     */
+    fun setLiveContent(
+        lead: String,
+        core: String,
+        line2: String,
+        accent: Int,
+        icon: android.graphics.drawable.Drawable?
+    ) {
+        liveLead.text = lead
+        liveLead.visibility = if (lead.isEmpty()) GONE else VISIBLE
+        liveCore.text = core
+        liveLine2.text = line2
+        liveLine2.visibility = if (line2.isEmpty()) GONE else VISIBLE
+        // 底板用强调色的 30% 透明度：纯色块在深色卡片上太抢眼，
+        // 半透明既能区分业务又不压过应用图标本身。
+        liveIconBg.setColor((accent and 0x00FFFFFF) or 0x4D000000)
+        liveIcon.setImageDrawable(icon)
+        liveIcon.visibility = if (icon == null) GONE else VISIBLE
+    }
+
     fun setExpanded(value: Boolean) {
         if (value == expanded) return
         expanded = value
-        val toExpanded = value && state == STATE_MEDIA
+        // 实时通知也能展开（音乐与实时通知是两套布局，展开目标不同）
+        val toExpanded = value && (state == STATE_MEDIA || state == STATE_LIVE)
 
         // 诊断：展开时打描边，便于在真机上确认视图边界
-        debugOutline = toExpanded && com.example.livenotification.island.config.IslandConfig.DEBUG_OUTLINE
+        debugOutline = toExpanded && state == STATE_MEDIA &&
+            com.example.livenotification.island.config.IslandConfig.DEBUG_OUTLINE
 
         if (state == STATE_MEDIA) {
             // 收起/展开两行必须互斥：同时 VISIBLE 会让收起态的标题
@@ -697,6 +950,11 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
             content.visibility = if (toExpanded) View.GONE else View.VISIBLE
             expandedContent.visibility = if (toExpanded) View.VISIBLE else View.GONE
             bars.visibility = if (toExpanded) View.GONE else View.VISIBLE
+        } else if (state == STATE_LIVE) {
+            content.visibility = if (toExpanded) View.GONE else View.VISIBLE
+            liveContent.visibility = if (toExpanded) View.VISIBLE else View.GONE
+            expandedContent.visibility = View.GONE
+            bars.visibility = View.GONE
         } else {
             content.visibility = View.VISIBLE
             expandedContent.visibility = View.GONE
@@ -713,15 +971,22 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
         // 本视图只负责内容切换与淡入。控制器在该变化后驱动一次布局。
         content.alpha = 1f
         if (toExpanded) {
-            expandedContent.alpha = 0f
-            expandedContent.animate().alpha(1f).setDuration(180L).start()
-            bars.animate().alpha(0f).setDuration(120L).start()
-            // 封面从小图"长大"铺满中岛
-            animateCoverHero(expand = true)
+            if (state == STATE_LIVE) {
+                // 实时通知：没有封面可"长大"，只做一次淡入
+                liveContent.alpha = 0f
+                liveContent.animate().alpha(1f).setDuration(160L).start()
+            } else {
+                expandedContent.alpha = 0f
+                expandedContent.animate().alpha(1f).setDuration(180L).start()
+                bars.animate().alpha(0f).setDuration(120L).start()
+                // 封面从小图"长大"铺满中岛
+                animateCoverHero(expand = true)
+            }
         } else {
             expandedContent.alpha = 1f
             bars.alpha = 1f
-            animateCoverHero(expand = false)
+            liveContent.alpha = 1f
+            if (state == STATE_MEDIA) animateCoverHero(expand = false)
         }
     }
 
@@ -823,9 +1088,38 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
 
     /** 收起态文字 */
     fun setCollapsedText(main: String, secondary: String?) {
-        title.text = main
-        subtitle.text = secondary.orEmpty()
-        subtitle.visibility = if (secondary.isNullOrEmpty()) View.GONE else View.VISIBLE
+        title.text = collapsedLabel(main, secondary)
+        subtitle.text = ""
+        subtitle.visibility = View.GONE
+        restartMarquee(title)
+    }
+
+    /**
+     * 收起态单行文案：「歌名 · 歌手」。
+     *
+     * 副标题那一段（含分隔点）用 [android.text.style.ForegroundColorSpan] 调成
+     * 次级色、[android.text.style.RelativeSizeSpan] 调成 0.92 倍 ——
+     * 一个 TextView 里做出"主文本亮、副文本灰且略小"的层次，
+     * 同时只有**一条**滚动轨道（两条独立的跑马灯会互相压字，真机截图确认）。
+     */
+    private fun collapsedLabel(main: String, secondary: String?): CharSequence {
+        val sec = secondary?.trim().orEmpty()
+        if (sec.isEmpty()) return main
+        val sep = " · "
+        val full = main + sep + sec
+        val sp = android.text.SpannableString(full)
+        val start = main.length + sep.length
+        sp.setSpan(
+            android.text.style.ForegroundColorSpan(SECONDARY),
+            start, full.length,
+            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        sp.setSpan(
+            android.text.style.RelativeSizeSpan(0.92f),
+            start, full.length,
+            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        return sp
     }
 
     /** 展开态文字（左下角：歌名 + 歌手） */
@@ -1597,6 +1891,67 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
         dragEnabled = enabled
     }
 
+    // ==================================================================
+    // 底部窄岛模式（由 IslandController 按配置驱动）
+    // ==================================================================
+
+    /**
+     * 窄岛布局开关。true = 收起态处于锁屏底部指纹位置：
+     *   · 小岛只保留播放/暂停键（上一首/下一首隐藏，用户要求"按钮取舍"）；
+     *   · 指纹热区内的触摸**放行**给锁屏（按指纹位置必须能指纹解锁，
+     *     不能被岛吃掉去展开中岛）。
+     */
+    private var bottomLayoutMode = false
+
+    /** 指纹热区半径：岛中心（=指纹中心）周围该范围内的触摸全部放行 */
+    private val fingerprintZoneRadiusPx: Int by lazy { dp(34) }
+
+    fun setBottomLayoutMode(on: Boolean) {
+        if (bottomLayoutMode == on) return
+        bottomLayoutMode = on
+        // 按钮取舍：窄岛只留播放/暂停
+        applyCompactControls()
+    }
+
+    /**
+     * 小岛右侧三个圆形按钮的可见性。
+     *
+     * ============ 用户反馈"非音乐也有暂停按钮"（2026-10-30）============
+     *
+     * 原来只有 setBottomLayoutMode 会去动 compactPrev/compactNext，
+     * 而 compactPlay **从来没有被隐藏过** —— 小岛显示导航、充电、耳机时，
+     * 右边依然挂着一个播放键，按了也没有媒体会话可控制。
+     * 现在只有媒体形态（STATE_MEDIA）才显示它们。
+     */
+    private fun applyCompactControls() {
+        val media = state == STATE_MEDIA
+        compactPlay.visibility = if (media) VISIBLE else GONE
+        compactPrev.visibility = if (media && !bottomLayoutMode) VISIBLE else GONE
+        compactNext.visibility = if (media && !bottomLayoutMode) VISIBLE else GONE
+    }
+
+    /** 实时通知页码：total<=1 时自动隐藏（没有可翻的） */
+    fun setLivePager(index: Int, total: Int) {
+        livePagerIndex = index
+        livePagerTotal = total
+        refreshLivePager()
+    }
+
+    private fun refreshLivePager() {
+        val show = state == STATE_LIVE && livePagerTotal > 1
+        livePager.visibility = if (show) VISIBLE else GONE
+        if (show) livePager.text = "${livePagerIndex + 1}/$livePagerTotal"
+    }
+
+    /** 触点是否落在指纹热区（岛中心周围 [fingerprintZoneRadiusPx] 圆内） */
+    private fun isInsideFingerprintZone(ev: android.view.MotionEvent): Boolean {
+        val cx = width / 2f
+        val cy = height / 2f
+        val dx = ev.x - cx
+        val dy = ev.y - cy
+        return dx * dx + dy * dy <= fingerprintZoneRadiusPx * fingerprintZoneRadiusPx
+    }
+
     fun setBiasFraction(fraction: Float) {
         currentBiasFraction = fraction.coerceIn(0f, 1f)
     }
@@ -1636,6 +1991,16 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
         when (ev.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
+                // ============ 窄岛模式：指纹热区放行（2026-10-30 用户要求）============
+                //
+                // 底部窄岛正好压在屏下指纹上。旧逻辑岛一律消费 DOWN（拖动/点击），
+                // 结果"按指纹的位置只会展开成中岛"，指纹解锁摸不到了。
+                // 现在：收起态 + 窄岛模式 + 触点在指纹热区内 → **直接返回 false**，
+                // 事件穿透给底下的锁屏指纹视图（UdfpsView），岛完全不参与本次手势。
+                // 热区外的触摸（封面/标题/播放键、上拖展开）照常。
+                if (bottomLayoutMode && !expanded && isInsideFingerprintZone(ev)) {
+                    return false
+                }
                 // 诊断（用户反馈"媒体按钮点击不了"）：记录岛有没有收到 DOWN。
                 // 打前 20 次即可，避免刷屏。
                 if (touchDiagCount < 20) {
@@ -1887,10 +2252,11 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
         // 那套算术随旧布局一起去掉了。
         //
         // 波浪进度条的线宽/振幅按卡片高度轻微缩放，高卡片上不会显得太细。
+        // 2026-10-30 用户反馈"浪太密集"：振幅 3→2dp、波长 18→36dp（更平缓舒展）
         val scale = (expandedHeightPx / 665f).coerceIn(0.8f, 1.4f)   // 665px = 190dp @3.5
         wavy.strokePx = dp(4).toFloat() * scale
-        wavy.amplitudePx = dp(3).toFloat() * scale
-        wavy.wavelengthPx = dp(18).toFloat()
+        wavy.amplitudePx = dp(2).toFloat() * scale
+        wavy.wavelengthPx = dp(36).toFloat()
 
         invalidateOutline()
     }
@@ -1969,6 +2335,38 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    /**
+     * 让 TextView 在文字超宽时**跑马灯轮播**（用户要求"太长可以让他轮着播"）。
+     *
+     * 三个条件缺一不可：
+     *   1. `ellipsize = MARQUEE`（不是 END，END 是直接截断）；
+     *   2. `marqueeRepeatLimit = -1`（无限循环，默认只跑一次就停）；
+     *   3. `isSelected = true` —— TextView 只有在 selected/focused 时才允许跑马灯，
+     *      而在 SystemUI 里我们没法给它真焦点（会抢输入焦点），selected 是标准做法。
+     *
+     * 文字不长时它什么都不会做（宽度够就不会滚动），所以短歌名不受影响。
+     */
+    private fun applyMarquee(tv: TextView) {
+        tv.setSingleLine(true)
+        tv.maxLines = 1
+        tv.ellipsize = TextUtils.TruncateAt.MARQUEE
+        tv.marqueeRepeatLimit = -1
+        tv.isSelected = true
+    }
+
+    /**
+     * 文字换了之后重新触发跑马灯。
+     *
+     * TextView 在 `setText` 后会重新算是否需要滚动，但如果它本来在滚动中、
+     * 或者上一个内容刚好"不需要滚动"，状态机会停在旧判定上（真机表现：
+     * 换歌之后新歌名不滚）。toggle 一次 selected 是最便宜的复位方式。
+     */
+    private fun restartMarquee(tv: TextView) {
+        if (tv.ellipsize !== TextUtils.TruncateAt.MARQUEE) return
+        tv.isSelected = false
+        tv.isSelected = true
+    }
 
     // ------------------------------------------------------------------
     // 与系统快捷方式一致的样式
@@ -2275,6 +2673,9 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
         const val STATE_MEDIA = 1
         const val STATE_STATUS = 2
 
+        /** 实时通知（导航/快递/取件码/行程）：有图标有字幕，可展开 */
+        const val STATE_LIVE = 3
+
         const val BTN_PREV = 1
         const val BTN_PLAY = 2
         const val BTN_NEXT = 3
@@ -2315,5 +2716,14 @@ class IslandView(context: Context) : FrameLayout(context), View.OnClickListener 
         private const val DEFAULT_SCRIM = 0xB8000000.toInt()
 
         private const val HAIRLINE = 0x33FFFFFF
+
+        /**
+         * 中岛封面的均匀压暗量（约 22%）。
+         *
+         * 只有渐变遮罩时，封面上半部是原亮度 —— 浅色封面会让整张卡"发白"。
+         * 0x38 = 56/255 ≈ 22%：足以把亮封面拉回深色卡的观感，
+         * 又不至于把封面本身压成一团黑。
+         */
+        private const val COVER_DIM = 0x38000000
     }
 }

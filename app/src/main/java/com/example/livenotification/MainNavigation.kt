@@ -32,12 +32,6 @@ fun MainNavigation(
 
     var selectedTab by remember { mutableIntStateOf(0) }
 
-    // ★ 锁屏岛设置页（整页覆盖，隐藏底部导航）
-    var showIslandSettings by remember { mutableStateOf(false) }
-
-    // ★ 气泡通知设置页（整页覆盖，隐藏底部导航）
-    var showBubbleSettings by remember { mutableStateOf(false) }
-
     // ★ 管理页的子页面状态，提升到这里，供首页长按跳转
     var manageSubPage by remember { mutableStateOf<String?>(null) }
 
@@ -45,18 +39,6 @@ fun MainNavigation(
     fun navigateToManageSubPage(page: String) {
         manageSubPage = page
         selectedTab = 1
-    }
-
-    // ★ 锁屏岛设置：整页覆盖（不显示底部导航），Compose 主题与主软件完全一致
-    if (showIslandSettings) {
-        IslandSettingsScreen(onBack = { showIslandSettings = false })
-        return
-    }
-
-    // ★ 气泡通知设置：同样整页覆盖
-    if (showBubbleSettings) {
-        BubbleSettingsScreen(onBack = { showBubbleSettings = false })
-        return
     }
 
     Scaffold(
@@ -84,18 +66,6 @@ fun MainNavigation(
                     },
                     label = { Text("管理") }
                 )
-                // 耳机降噪控制（由 Xposed 模块在欢律进程内执行实际切换）
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    icon = {
-                        Icon(
-                            imageVector = Icons.Filled.Headphones,
-                            contentDescription = "耳机"
-                        )
-                    },
-                    label = { Text("耳机") }
-                )
             }
         }
     ) { innerPadding ->
@@ -112,9 +82,6 @@ fun MainNavigation(
                     onLongPressTrip = { navigateToManageSubPage("trip_train") },
                     onLongPressFlight = { navigateToManageSubPage("trip_flight") },
                     onLongPressExpress = { navigateToManageSubPage("express") },
-                    onOpenBudsControl = { selectedTab = 2 },
-                    onOpenIslandSettings = { showIslandSettings = true },
-                    onOpenBubbleSettings = { showBubbleSettings = true }
                 )
                 1 -> ManageScreen(
                     dao = dao,
@@ -124,7 +91,6 @@ fun MainNavigation(
                     onSubPageChange = { manageSubPage = it },
                     onReplayOnboarding = onReplayOnboarding,
                 )
-                2 -> BudsControlScreen()
             }
         }
     }

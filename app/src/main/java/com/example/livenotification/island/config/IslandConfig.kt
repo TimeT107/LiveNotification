@@ -34,7 +34,44 @@ object IslandConfig {
 
     /** 总开关 */
     const val KEY_ENABLED = "enabled"
-    const val DEF_ENABLED = true
+
+    /**
+     * 默认**关闭**（2026-10-30 用户要求）。
+     *
+     * 早期为了"装完就能看到效果"把默认值设成 true，还让开机时强制复位成 true，
+     * 结果用户一旦关掉，重启又被打开 —— 他明确反对这种行为：
+     * "为什么我每次重启之后又自动给我把这俩打开了"。
+     * 现在装完默认关，用户打开一次就记住，绝不再自行修改。
+     */
+    const val DEF_ENABLED = false
+
+    /**
+     * 熔断标记：这次关闭是"熔断自救"而不是用户主动关的。
+     *
+     * 开机只复位这种关闭 —— 用户自己关掉的必须尊重。
+     * 只有区分得开，"熔断后还能自己爬起来"和"别动用户的设置"才能同时成立。
+     */
+    const val KEY_BREAKER_OFF = "breaker_off"
+
+    // ---- 位置模式（锁屏岛大改②：给用户选新旧位置） ----
+
+    /** 位置模式：0 = 经典位置（垂直 bias 控制），1 = 底部窄岛（手电筒/相机一排中间） */
+    const val KEY_POSITION_MODE = "position_mode"
+    const val POSITION_TOP = 0
+    const val POSITION_BOTTOM_CENTER = 1
+    const val DEF_POSITION_MODE = POSITION_TOP
+
+    /** 底部窄岛宽度占屏幕宽度百分比（仅 position_mode=1 时生效） */
+    const val KEY_BOTTOM_WIDTH_PERCENT = "bottom_width_percent"
+    const val DEF_BOTTOM_WIDTH_PERCENT = 40
+
+    /**
+     * 底部窄岛中心距屏幕底部的距离（dp），对手电筒/相机按钮的中心高度。
+     * 默认 60dp 是按常见锁屏快捷按钮（64dp 高、底部 24~28dp 边距）估的，
+     * 真机标定后可微调。
+     */
+    const val KEY_BOTTOM_CENTER_DP = "bottom_center_dp"
+    const val DEF_BOTTOM_CENTER_DP = 60
 
     /**
      * 垂直位置，0..100。数值越大越靠下。
@@ -124,6 +161,55 @@ object IslandConfig {
     const val KEY_DEBUG_ALWAYS_SHOW = "debug_always_show"
     const val DEF_DEBUG_ALWAYS_SHOW = true
 
+    // ---- 实时通知联动（锁屏岛承载实时通知）----
+
+    /**
+     * 是否让锁屏岛承载实时通知（导航 / 快递 / 取件码 / 行程 / 手电筒）。
+     *
+     * 默认开：这是"岛与实时通知联动"的开关。关掉后岛只显示音乐与系统状态，
+     * 实时通知回到锁屏通知卡的老样子。
+     */
+    const val KEY_LIVE_ENABLED = "live_on_island"
+    const val DEF_LIVE_ENABLED = true
+
+    /**
+     * 同时有多条实时通知时的显示顺序（逗号分隔的组 id）。
+     *
+     * 值由模块进程从 `LiveDisplayOrderSettings` 抄进配置快照
+     * （见 ConfigPush.writeSnapshot），SystemUI 侧只读不算 ——
+     * 排序规则只有一处实现，避免两边漂移。
+     */
+    const val KEY_LIVE_ORDER = "live_order"
+    const val DEF_LIVE_ORDER = ""
+
+    // ---- 状态芯片（promoted chip）的样式 / 长度 ----
+
+    /**
+     * 芯片文字最多几个字（0 = 不限）。
+     *
+     * 状态栏那条 chip 的长度几乎完全由文字决定（图标+内边距固定），
+     * 所以"长度可控"实际上就是"字数可控"：超出的部分在这里截断并补省略号，
+     * 而不是等系统去挤旁边的时间/信号。
+     */
+    const val KEY_CHIP_TEXT_MAX = "chip_text_max"
+    const val DEF_CHIP_TEXT_MAX = 6
+
+    /** 芯片展开卡圆角（dp） */
+    const val KEY_CHIP_CORNER_DP = "chip_corner_dp"
+    const val DEF_CHIP_CORNER_DP = 28
+
+    /** 芯片展开卡标题字号（sp） */
+    const val KEY_CHIP_TITLE_SP = "chip_title_sp"
+    const val DEF_CHIP_TITLE_SP = 18
+
+    /**
+     * 芯片展开卡底色暗度（0..100）。
+     *
+     * 0 = 只用专辑取色（偏亮），100 = 几乎纯黑。默认 82 与旧观感一致。
+     */
+    const val KEY_CHIP_DARK = "chip_dark"
+    const val DEF_CHIP_DARK = 82
+
     /** 模块自检：hook 成功时写入的时间戳（由 SystemUI 进程写） */
     const val KEY_LAST_HOOK_AT = "last_hook_at"
 
@@ -205,6 +291,9 @@ object IslandConfig {
      */
     val SNAPSHOT_DEFAULTS: Map<String, Any> = mapOf(
         KEY_ENABLED to DEF_ENABLED,
+        KEY_POSITION_MODE to DEF_POSITION_MODE,
+        KEY_BOTTOM_WIDTH_PERCENT to DEF_BOTTOM_WIDTH_PERCENT,
+        KEY_BOTTOM_CENTER_DP to DEF_BOTTOM_CENTER_DP,
         KEY_VERTICAL_BIAS to DEF_VERTICAL_BIAS,
         KEY_WIDTH_PERCENT to DEF_WIDTH_PERCENT,
         KEY_MAX_WIDTH_DP to DEF_MAX_WIDTH_DP,
@@ -215,7 +304,13 @@ object IslandConfig {
         KEY_DEBUG_ALWAYS_SHOW to DEF_DEBUG_ALWAYS_SHOW,
         KEY_DEBUG_LOG to DEF_DEBUG_LOG,
         KEY_DRAG_ENABLED to DEF_DRAG_ENABLED,
-        KEY_MUSIC_STYLE to DEF_MUSIC_STYLE
+        KEY_MUSIC_STYLE to DEF_MUSIC_STYLE,
+        KEY_LIVE_ENABLED to DEF_LIVE_ENABLED,
+        KEY_LIVE_ORDER to DEF_LIVE_ORDER,
+        KEY_CHIP_TEXT_MAX to DEF_CHIP_TEXT_MAX,
+        KEY_CHIP_CORNER_DP to DEF_CHIP_CORNER_DP,
+        KEY_CHIP_TITLE_SP to DEF_CHIP_TITLE_SP,
+        KEY_CHIP_DARK to DEF_CHIP_DARK
     )
 
     /** 坐标合法性收敛 */

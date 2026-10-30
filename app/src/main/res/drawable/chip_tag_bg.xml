@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 状态标签底：圆角胶囊小标签（HyperOS 焦点通知的"状态标签"）。
+     文字色由代码 setTextColor 按深浅主题设置，这里只给一个轻 tint 底。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <corners android:radius="9dp" />
+    <solid android:color="#1A6B5B95" />
+</shape>

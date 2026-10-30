@@ -41,6 +41,10 @@ class MainActivity : ComponentActivity() {
 
         ExpressStore.init(this)
 
+        // ★ 通知监听器自检：已授权但没连上 → 主动 requestRebind
+        // （装新 APK 后系统不自动重绑，音乐 chip / 导航实时通知会静默失联）
+        ListenerHealth.ensureRebindIfEnabled(this)
+
         requestPermissions(
             arrayOf(
                 Manifest.permission.POST_NOTIFICATIONS,

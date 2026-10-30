@@ -54,15 +54,15 @@ class WavyProgressBar @JvmOverloads constructor(
             invalidate()
         }
 
-    /** 波浪振幅（px）。MD3 大约 3dp。 */
-    var amplitudePx: Float = dp(3f)
+    /** 波浪振幅（px）。2026-10-30 用户反馈浪太密集：3→2dp（更平缓） */
+    var amplitudePx: Float = dp(2f)
         set(value) {
             field = value
             invalidate()
         }
 
-    /** 波浪波长（px）。MD3 大约 16dp 一个波峰周期。 */
-    var wavelengthPx: Float = dp(18f)
+    /** 波浪波长（px）。2026-10-30 用户反馈浪太密集：18→36dp（更舒展） */
+    var wavelengthPx: Float = dp(36f)
         set(value) {
             field = value
             invalidate()

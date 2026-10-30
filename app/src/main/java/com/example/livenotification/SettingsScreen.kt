@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -39,6 +40,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -77,6 +79,9 @@ fun SettingsScreen(
     }
     var flashlight by remember(refreshTick) {
         mutableStateOf(FeaturePreferences.isFlashlightEnabled(context))
+    }
+    var replaceChip by remember(refreshTick) {
+        mutableStateOf(ChipReplaceSettings.readEnabled(context))
     }
     val permissionItems = remember { buildPermissionItems() }
 
@@ -202,6 +207,108 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("重新查看引导")
+                    }
+                }
+            }
+
+            SectionTitle("实验")
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                ),
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    ToggleSetting(
+                        title = "自绘实时通知卡",
+                        subtitle = "用自绘卡片替换所有实时通知（Live Update）展开后的样式。" +
+                                "仅 LSPosed/root 生效，关闭后恢复系统默认样式。",
+                        checked = replaceChip,
+                        onChange = {
+                            replaceChip = it
+                            ChipReplaceSettings.writeEnabled(context, it)
+                        },
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+                    HorizontalDivider()
+                    Spacer(Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                context.startActivity(
+                                    android.content.Intent(
+                                        context,
+                                        ChipCardLabActivity::class.java
+                                    )
+                                )
+                            }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "实时通知卡片预览",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "预览点开状态栏 chip 之后展开的卡片",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(
+                            Icons.Filled.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            SectionTitle("外观")
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                ),
+            ) {
+                var iconKind by remember { mutableIntStateOf(AppIconSettings.read(context)) }
+                Column(Modifier.padding(16.dp)) {
+                    Text(
+                        "桌面图标",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "换手机桌面上的软件图标。切换后桌面可能要几秒才刷新，" +
+                            "个别启动器需要手动滑动一下桌面。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = iconKind == AppIconSettings.ICON_DEFAULT,
+                            onClick = {
+                                iconKind = AppIconSettings.ICON_DEFAULT
+                                AppIconSettings.apply(context, AppIconSettings.ICON_DEFAULT)
+                            },
+                            label = { Text("默认") },
+                        )
+                        FilterChip(
+                            selected = iconKind == AppIconSettings.ICON_MASCOT,
+                            onClick = {
+                                iconKind = AppIconSettings.ICON_MASCOT
+                                AppIconSettings.apply(context, AppIconSettings.ICON_MASCOT)
+                            },
+                            label = { Text("薯片小人") },
+                        )
                     }
                 }
             }

@@ -25,7 +25,10 @@ class MusicNotificationManager(
         context.getSystemService(NotificationManager::class.java)
 
     companion object {
-        private const val CHANNEL_ID = "music_playback"
+        // v2：旧渠道是 IMPORTANCE_HIGH，每次 re-post 都可能触发 heads-up
+        // 「时不时弹一下」。渠道重要性创建后不能调低，只能换新 id 重建。
+        private const val CHANNEL_ID = "music_playback_v2"
+        private const val LEGACY_CHANNEL_ID = "music_playback"
         private const val SUMMARY_CHANNEL_ID = "music_summary"
         private const val NOTIFICATION_ID = 1003
         private const val SUMMARY_NOTIFICATION_ID = 9999
@@ -44,17 +47,62 @@ class MusicNotificationManager(
     private var pendingRetry: Runnable? = null
 
     fun createChannel() {
+        recreateChannelWith(NotificationManager.IMPORTANCE_LOW)
+    }
+
+    /**
+     * 按指定重要性重建音乐渠道（「自定义实时通知优先级」入口）。
+     * 已存在渠道的重要性变更会被系统忽略，重建只影响之后发出的通知；
+     * 音乐通知秒级刷新，改完立即生效。
+     */
+    fun recreateChannelWith(importance: Int) {
+        // ★ 非破坏性：deleteNotificationChannel 会**连带取消**挂在该渠道上的
+        // 全部通知。只有重要性真的要变（优先级设置改档）才走删+建；
+        // 同重要性时直接 create 同 id（只更新名称/描述，不取消已挂通知），
+        // 否则服务每次启动都会把正在播的音乐通知掐掉一次。
+        val existing = runCatching { manager.getNotificationChannel(CHANNEL_ID) }.getOrNull()
+        if (existing != null && existing.importance == importance) {
+            val mainChannel = NotificationChannel(
+                CHANNEL_ID,
+                "音乐播放",
+                importance
+            ).apply {
+                description = "正在播放的音乐"
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                setSound(null, null)
+                enableVibration(false)
+            }
+            manager.createNotificationChannel(mainChannel)
+            runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
+            ensureSummaryChannel()
+            return
+        }
+        if (existing != null) {
+            runCatching { manager.deleteNotificationChannel(CHANNEL_ID) }
+            // 渠道删除会取消已挂通知；清掉去重 hash，让下一次 show() 必定重发补位
+            lastHash = 0
+        }
+        // IMPORTANCE_LOW：无声、无震动、不弹 heads-up —— 锁屏 chip 的渲染
+        // 只看 requestPromotedOngoing，与渠道重要性无关。
         val mainChannel = NotificationChannel(
             CHANNEL_ID,
             "音乐播放",
-            NotificationManager.IMPORTANCE_HIGH
+            importance
         ).apply {
             description = "正在播放的音乐"
+            // 渠道级锁屏可见性也放开：实际生效值 = min(渠道, 通知)，渠道 SECRET/PRIVATE
+            // 会把通知级 PUBLIC 压回去
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             setSound(null, null)                 // ★ 无声音
             enableVibration(false)                // ★ 无震动
         }
         manager.createNotificationChannel(mainChannel)
+        // 迁移：删掉旧的 HIGH 渠道（重要性无法原地调低）
+        runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
+        ensureSummaryChannel()
+    }
 
+    private fun ensureSummaryChannel() {
         val summaryChannel = NotificationChannel(
             SUMMARY_CHANNEL_ID,
             " ",
@@ -62,7 +110,7 @@ class MusicNotificationManager(
         ).apply {
             description = " "
             setShowBadge(false)
-            lockscreenVisibility = Notification.VISIBILITY_SECRET
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
         manager.createNotificationChannel(summaryChannel)
     }
@@ -159,7 +207,10 @@ class MusicNotificationManager(
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setAutoCancel(false)
-            .setVisibility(Notification.VISIBILITY_SECRET)
+            // ★ 必须 PUBLIC：锁屏状态芯片遵循锁屏隐私规则，SECRET/PRIVATE 会被
+            // 脱敏 —— 芯片没内容、点击也展不开（v9.11 真机实测两个症状同根因）。
+            // 通知列表里那行卡仍由 SHADE.ROW.HIDE 隐藏，PUBLIC 不影响「只留 chip」。
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setShowWhen(false)
             .setWhen(createdWhen)
             .setUsesChronometer(false)
@@ -187,6 +238,11 @@ class MusicNotificationManager(
             builder.setProgress(100, progressPercent, false)
         }
 
+        // 音乐卡走专属效果：CardRestyle 会在系统模板上就地改造成横向卡
+        // （封面 + 控制行）。打上豁免标记，让 ChipReplaceHook 的三段式自绘卡
+        // 别碰它 —— 否则系统模板根被顶掉，CardRestyle 找不到 tag="progress" 的模板就静默失效。
+        ChipCardExtras.markExempt(builder)
+
         manager.notify(NOTIFICATION_ID, builder.build())
 
         val summaryBuilder = Notification.Builder(context, SUMMARY_CHANNEL_ID)
@@ -197,7 +253,7 @@ class MusicNotificationManager(
             .setShowWhen(false)
             .setSound(null)
             .setVibrate(null)
-            .setVisibility(Notification.VISIBILITY_SECRET)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
         manager.notify(SUMMARY_NOTIFICATION_ID, summaryBuilder.build())
 
         if (albumArt == null) scheduleCoverRetry(data)
@@ -228,7 +284,8 @@ class MusicNotificationManager(
         albumColor: Int
     ): Notification.ProgressStyle {
 
-        val remainingColor = 0x33FFFFFF.toInt()
+        // 余段提高一点不透明度：卡片底色由专辑色派生，33 段几乎不可见
+        val remainingColor = 0x59FFFFFF.toInt()
         val completedLength = progress.coerceIn(1, 99)
         val remainingLength = 100 - completedLength
 
@@ -376,6 +433,18 @@ class MusicNotificationManager(
      * - 空白：返回 "MUSIC"
      */
     private fun compress(text: String): String {
+
+        // ============ 用户可调的字数上限优先 ============
+        //
+        // 用户反馈"状态芯片太长"并要一个可选项，所以把硬编码的
+        // 「中文 4 字 / ASCII 6 字符」规则改成读设置（KEY_CHIP_TEXT_MAX）。
+        // 设成 0 才退回下面那套老规则（有些用户就喜欢极短）。
+        val max = ChipStyleSettings.textMax(context)
+        if (max > 0) {
+            val src = text.trim()
+            if (src.isEmpty()) return "MUSIC"
+            return if (src.length <= max) src else src.take(max) + "…"
+        }
 
         // ★ 全角字符：CJK 汉字 + 平假名 + 片假名
         val fullWidthOnly = text.filter { code ->

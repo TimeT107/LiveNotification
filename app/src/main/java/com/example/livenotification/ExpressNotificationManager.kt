@@ -123,6 +123,32 @@ class ExpressNotificationManager(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
             builder.setRequestPromotedOngoing(true)
             builder.setShortCriticalText("待取件")
+
+            // ============ 展开态三段式 ============
+            // 快递是「取件码要看一眼就能抄」的场景：核心区用 text-highlight
+            // 把码放大，操作区直接给「复制」按钮（无图形，所以按钮能显示）。
+            val second = items.getOrNull(1)
+            ChipCardExtras.attach(
+                builder,
+                ChipCardSpec(
+                    lead = first.location,
+                    leadSub = if (count > 1) "等 $count 件" else "",
+                    core = first.code,
+                    line2 = second?.let { "${it.location} · ${it.code}" }.orEmpty(),
+                    action = "复制",
+                    footLeft = "共 $count 件待取",
+                    accent = ChipCard.EXPRESS,
+                    center = ChipCenterStyle.TEXT,
+                    trailing = ChipTrailingStyle.BUTTONS,
+                )
+            )
+        }
+
+        // ★ 显示顺序层：更高优先组的实时通知活跃时快递让位不发，
+        // 高优组撤回后下次取件刷新（ExpressStore 变更时）自动补位。
+        if (!LiveDisplayOrderSettings.shouldPost(context, LiveDisplayOrderSettings.GROUP_EXPRESS)) {
+            lastHash = 0
+            return
         }
 
         manager.notify(
