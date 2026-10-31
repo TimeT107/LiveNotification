@@ -49,21 +49,14 @@ import androidx.compose.ui.unit.dp
 private const val GITHUB_URL = "https://github.com/TimeT107/LiveNotification"
 
 /**
- * 「关于」页：项目信息 + GitHub 地址 + 底部赞赏入口。
- * 赞赏入口点进去是单独的页面（收款码 + "随便捐赠多少都行"说明）。
+ * 「关于」页：项目信息 + GitHub 地址 + 开源许可。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AboutScreen(onBack: () -> Unit) {
     val context = LocalContext.current
-    var showDonate by remember { mutableStateOf(false) }
 
-    BackHandler { if (showDonate) showDonate = false else onBack() }
-
-    if (showDonate) {
-        DonateScreen(onBack = { showDonate = false })
-        return
-    }
+    BackHandler { onBack() }
 
     Scaffold(
         topBar = {
@@ -147,77 +140,6 @@ fun AboutScreen(onBack: () -> Unit) {
                 AboutInfoRow("问题反馈", "GitHub Issues")
             }
 
-            Spacer(Modifier.height(8.dp))
-
-            FilledTonalButton(
-                onClick = { showDonate = true },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("赞赏")
-            }
-
-            Spacer(Modifier.height(32.dp))
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun DonateScreen(onBack: () -> Unit) {
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("赞赏", fontWeight = FontWeight.SemiBold) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainer
-                ),
-            )
-        }
-    ) { inner ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(inner)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Spacer(Modifier.height(8.dp))
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                ),
-            ) {
-                Image(
-                    painter = painterResource(id = R.drawable.ic_donation_qr),
-                    contentDescription = "赞赏码",
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(8.dp),
-                    contentScale = ContentScale.Fit,
-                )
-            }
-
-            Spacer(Modifier.height(16.dp))
-            Text(
-                "随便捐赠多少都行，感谢支持！",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "微信扫码即可",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             Spacer(Modifier.height(32.dp))
         }
     }
