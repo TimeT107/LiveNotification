@@ -36,9 +36,14 @@ class MusicNotificationManager(
         private val ICON_SMALL = R.drawable.ic_music
 
         private const val FALLBACK_COLOR = 0xFFE07A7A.toInt()
+
+        /** 纯进度更新的最小间隔（毫秒）：高频重发会让 chip 文字被隐藏（v9.43） */
+        private const val PROGRESS_NOTIFY_INTERVAL_MS = 10_000L
     }
 
     private var lastHash: Int = 0
+    private var lastContentHash: Int = 0
+    private var lastNotifyAt: Long = 0L
     private var createdWhen: Long = 0L
 
     private val colorCache = mutableMapOf<Int, Int>()
@@ -81,6 +86,8 @@ class MusicNotificationManager(
             runCatching { manager.deleteNotificationChannel(CHANNEL_ID) }
             // 渠道删除会取消已挂通知；清掉去重 hash，让下一次 show() 必定重发补位
             lastHash = 0
+                lastContentHash = 0
+                lastNotifyAt = 0L
         }
         // IMPORTANCE_LOW：无声、无震动、不弹 heads-up —— 锁屏 chip 的渲染
         // 只看 requestPromotedOngoing，与渠道重要性无关。
@@ -155,19 +162,40 @@ class MusicNotificationManager(
 
         val positionSecond = (position / 1000L).toInt()
 
-        val hash = buildString {
+        // ⚠ 不能把 albumArt?.hashCode() 放进内容哈希：Bitmap 的 hashCode 是
+        // 对象身份哈希，Apple Music 每次取 metadata 都返回新 Bitmap 对象，
+        // 会导致 contentHash 每秒都"变化"、节流完全失效（v9.44 真机实测）。
+        // 封面变化必然伴随切歌（title/artist 变），这里不参与判重。
+        val contentHash = buildString {
             append(title).append('|')
             append(artist).append('|')
-            append(data.isPlaying).append('|')
-            append(albumArt?.hashCode()).append('|')
+            append(data.isPlaying)
+        }.hashCode()
+
+        val hash = buildString {
+            append(contentHash).append('|')
             append(positionSecond)
         }.hashCode()
 
-        if (hash == lastHash) {
+        val contentChanged = contentHash != lastContentHash
+        if (!contentChanged && hash == lastHash) {
             if (albumArt == null) scheduleCoverRetry(data)
             return
         }
+
+        // ============ 进度更新节流（v9.43，真机实验实锤）============
+        //
+        // 每 1 秒重发一次通知会让状态栏 chip **永远处于过渡态、文字被整体
+        // 隐藏**（只剩音符图标胶囊）；媒体一暂停（更新流停止），文字立刻
+        // 回来。所以纯进度 tick 限速：内容没变时最多 4 秒发一次，让 chip
+        // 有时间渲染完成。内容变化（切歌/暂停/封面）不受限，立即发。
+        val nowMs = System.currentTimeMillis()
+        if (!contentChanged && nowMs - lastNotifyAt < PROGRESS_NOTIFY_INTERVAL_MS) {
+            return // 不动 lastHash，下个 tick 重新评估
+        }
+        lastContentHash = contentHash
         lastHash = hash
+        lastNotifyAt = nowMs
 
         if (createdWhen == 0L) {
             createdWhen = System.currentTimeMillis()
@@ -202,6 +230,11 @@ class MusicNotificationManager(
         val builder = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(ICON_SMALL)
             .setContentTitle(chip)
+            // ★ 状态栏 chip 的文字直接吃这个字段（A17 promoted 管线：
+            //   Notification.getShortCriticalText() → 模型 shortCriticalText →
+            //   OngoingActivityChip 渲染）。不设置时模型为 null，chip 退化成
+            //   纯图标胶囊（v9.41 真机 + dumpsys 对照实锤）。
+            .setShortCriticalText(chip)
             .setContentText(displayLine)          // ★ 完整歌名
             .setContentIntent(controlPending)
             .setOngoing(true)
@@ -271,6 +304,8 @@ class MusicNotificationManager(
 
             if (art != null) {
                 lastHash = 0
+                lastContentHash = 0
+                lastNotifyAt = 0L
                 show(data)
             }
         }
@@ -394,6 +429,8 @@ class MusicNotificationManager(
         manager.cancel(NOTIFICATION_ID)
         manager.cancel(SUMMARY_NOTIFICATION_ID)
         lastHash = 0
+                lastContentHash = 0
+                lastNotifyAt = 0L
         createdWhen = 0L
         pendingRetry?.let { handler.removeCallbacks(it) }
         pendingRetry = null

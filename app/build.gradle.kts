@@ -16,8 +16,8 @@ android {
         applicationId = "com.example.livenotification"
         minSdk = 35
         targetSdk = 36
-        versionCode = 54
-        versionName = "9.40"
+        versionCode = 61
+        versionName = "9.47"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

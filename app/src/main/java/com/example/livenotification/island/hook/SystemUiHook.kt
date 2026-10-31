@@ -506,6 +506,48 @@ class SystemUiHook(
         hookViewVisibilityGuard()
         hookRebindAfter()
         hookShadeRowHider()
+        hookShortCriticalTextProbe()
+    }
+
+    /**
+     * Hook ID：`CHIP.TEXT.PROBE`（短名 **ChipTextProbe**）。
+     *
+     * v9.42 实测：通知 extras 里明明有 android.shortCriticalText（"REMEMB…"），
+     * 但 promoted 模型的 shortCriticalText 仍是 null → 状态栏 chip 退化成
+     * 纯图标。管线的取值入口是 `Notification.getShortCriticalText()` ——
+     * 这里挂钩实测它对我们通知的返回值，确认"设了字段但 getter 读不到"的
+     * 具体环节。
+     */
+    private fun hookShortCriticalTextProbe() {
+        try {
+            var lastLogged: String? = null
+            XposedBridge.hookAllMethods(
+                android.app.Notification::class.java,
+                "getShortCriticalText",
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        try {
+                            val n = param.thisObject as? android.app.Notification ?: return
+                            val extraVal = runCatching {
+                                n.extras.getCharSequence("android.shortCriticalText")
+                                    ?.toString()
+                            }.getOrNull()
+                            val result = param.result as? String
+                            val marker = "extra=${extraVal?.let { "[$it]" } ?: "null"} " +
+                                "getter=${result?.let { "[$it]" } ?: "null"}"
+                            if (marker != lastLogged) {
+                                lastLogged = marker
+                                log.i("ChipTextProbe：$marker")
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            )
+            log.i("已挂 Notification.getShortCriticalText（ChipTextProbe）")
+        } catch (t: Throwable) {
+            log.e("挂 ChipTextProbe 失败", t)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -639,8 +681,35 @@ class SystemUiHook(
                                         ?: return@runCatching
                                     val value = param.args.getOrNull(0) as? Boolean ?: false
                                     val own = isOwnMusicRow(row)
-                                    // 诊断：确认"点 chip"到底走不走这两个 setter
-                                    //（v9.38 结论待验证：A17 chip 点击可能不设 mUserExpanded）
+                                    // 诊断：点 chip 时行的完整状态——父链、SBN 读取、
+                                    // 内容子视图，用于解释"展开空白"。
+                                    if (value && !own) {
+                                        val adapterOk = runCatching {
+                                            val a = XposedHelpers.getObjectField(
+                                                row, "mEntryAdapter"
+                                            )
+                                            a != null &&
+                                                XposedHelpers.callMethod(a, "getSbn") != null
+                                        }.getOrDefault(false)
+                                        val chain = StringBuilder()
+                                        var p: Any? = row.parent
+                                        var d = 0
+                                        while (p != null && d < 6) {
+                                            chain.append(" <- ").append(
+                                                p.javaClass.simpleName.ifEmpty { p.javaClass.name }
+                                            )
+                                            p = (p as? android.view.View)?.parent
+                                            d++
+                                        }
+                                        if (row.parent == null) chain.append(" <- (游离)")
+                                        val childInfo = (row as? android.view.ViewGroup)
+                                            ?.let { g -> "${g.childCount}个子视图" } ?: "非容器"
+                                        log.i(
+                                            "SHADE.ROW.HIDE 诊断[$name(true)] adapter有SBN=$adapterOk " +
+                                                "vis=${row.visibility}$chain $childInfo " +
+                                                "w=${row.width} h=${row.height}"
+                                        )
+                                    }
                                     if (own || value) {
                                         log.i(
                                             "SHADE.ROW.HIDE 诊断：$name($value) ownMusic=$own " +
