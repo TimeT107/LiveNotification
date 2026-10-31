@@ -507,7 +507,82 @@ class SystemUiHook(
         hookRebindAfter()
         hookShadeRowHider()
         hookShortCriticalTextProbe()
+        hookChipTapBridge()
     }
+
+    /** 最近一次确认的自家行（弱引用，防泄漏；CHIP.TAP 放行时用） */
+    @Volatile
+    private var lastOwnRowRef: java.lang.ref.WeakReference<android.view.View>? = null
+
+    /** CHIP.TAP 日志节流 */
+    @Volatile
+    private var lastTapActionAt = 0L
+
+    /** chip 点击事件到达的统一处理：置 15s 放行请求并恢复自家行可见 */
+    private fun onChipTapDetected(source: String) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val row = lastOwnRowRef?.get()
+        if (row != null) {
+            runCatching {
+                XposedHelpers.setAdditionalInstanceField(row, "lnUserExpandReq", true)
+                XposedHelpers.setAdditionalInstanceField(row, "lnUserExpandReqAt", now)
+            }
+            evaluateShadeRowHide(row)
+        }
+        if (now - lastTapActionAt > 2000L) {
+            lastTapActionAt = now
+            log.mark("CHIP.TAP：点击事件到达[$source]，放行展开卡 15s（row可用=${row != null}）")
+        }
+    }
+
+    /**
+     * Hook ID：`CHIP.TAP.BRIDGE`（短名 **ChipTap**，v9.51 收敛版）。
+     *
+     * chip 是纯 Compose 组件（statusbar.chips.ui.compose.OngoingActivityChipKt.
+     * OngoingActivityChip），View.performClick 不触发；系统的行为链是
+     * Compose 点击 lambda → ClickBehavior（ShowHeadsUpNotification）。
+     * v9.50 六个候选类真机实锤只有这一个触发：
+     *   OngoingActivityChipKt$OngoingActivityChip$2$1#invoke
+     * 这里只挂它（+ HeadsUpCoordinator 侧一个备胎），任一被调用即视为
+     * "chip 被点了"→ onChipTapDetected 放行展开卡 15s。
+     */
+    private fun hookChipTapBridge() {
+        val candidates = listOf(
+            "com.android.systemui.statusbar.chips.ui.compose." +
+                "OngoingActivityChipKt\$OngoingActivityChip\$2\$1",
+            "com.android.systemui.statusbar.notification.collection.coordinator." +
+                "HeadsUpCoordinator\$onPromotedNotificationChipTapEvent\$1"
+        )
+        var hooked = 0
+        val tapSeen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        for (name in candidates) {
+            runCatching {
+                val clazz = XposedHelpers.findClass(name, classLoader)
+                for (m in clazz.declaredMethods) {
+                    runCatching {
+                        XposedBridge.hookMethod(
+                            m,
+                            object : XC_MethodHook() {
+                                override fun afterHookedMethod(param: MethodHookParam) {
+                                    try {
+                                        val key = "${clazz.simpleName}#${m.name}"
+                                        if (tapSeen.add(key)) {
+                                            log.i("CHIP.TAP.PROBE：$key 首次触发")
+                                        }
+                                        onChipTapDetected(key)
+                                    } catch (_: Throwable) {
+                                    }
+                                }
+                            }
+                        )
+                        hooked++
+                    }
+                }
+            }
+        }
+        log.i("CHIP.TAP.BRIDGE：候选 ${candidates.size} 个类，已挂 $hooked 个方法")
+    }
+
 
     /**
      * Hook ID：`CHIP.TEXT.PROBE`（短名 **ChipTextProbe**）。
@@ -680,35 +755,19 @@ class SystemUiHook(
                                     val row = param.thisObject as? android.view.View
                                         ?: return@runCatching
                                     val value = param.args.getOrNull(0) as? Boolean ?: false
-                                    val own = isOwnMusicRow(row)
-                                    // 诊断：点 chip 时行的完整状态——父链、SBN 读取、
-                                    // 内容子视图，用于解释"展开空白"。
-                                    if (value && !own) {
-                                        val adapterOk = runCatching {
-                                            val a = XposedHelpers.getObjectField(
-                                                row, "mEntryAdapter"
+                                    // v9.48：SBN 身份 + 自绘卡 tag 身份双通道。
+                                    // 点 chip 展开瞬间 mEntryAdapter.getSbn() 会读出
+                                    // null（v9.41/11:18 ownMusic=false 的根因），
+                                    // CardRestyle 注入的 lnk_chip_* tag 兜底辨认。
+                                    val own = isOwnMusicRow(row) || isOwnRowByTag(row)
+                                    if (own && name == "setUserExpanded") {
+                                        // 记录"用户点击展开"请求：evaluateShadeRowHide
+                                        // 据此放行（展开空白修复）；收起(false)清除。
+                                        runCatching {
+                                            XposedHelpers.setAdditionalInstanceField(
+                                                row, "lnUserExpandReq", value
                                             )
-                                            a != null &&
-                                                XposedHelpers.callMethod(a, "getSbn") != null
-                                        }.getOrDefault(false)
-                                        val chain = StringBuilder()
-                                        var p: Any? = row.parent
-                                        var d = 0
-                                        while (p != null && d < 6) {
-                                            chain.append(" <- ").append(
-                                                p.javaClass.simpleName.ifEmpty { p.javaClass.name }
-                                            )
-                                            p = (p as? android.view.View)?.parent
-                                            d++
                                         }
-                                        if (row.parent == null) chain.append(" <- (游离)")
-                                        val childInfo = (row as? android.view.ViewGroup)
-                                            ?.let { g -> "${g.childCount}个子视图" } ?: "非容器"
-                                        log.i(
-                                            "SHADE.ROW.HIDE 诊断[$name(true)] adapter有SBN=$adapterOk " +
-                                                "vis=${row.visibility}$chain $childInfo " +
-                                                "w=${row.width} h=${row.height}"
-                                        )
                                     }
                                     if (own || value) {
                                         log.i(
@@ -769,6 +828,18 @@ class SystemUiHook(
         return sbn.id == 1003 || sbn.id == 9999
     }
 
+    /**
+     * 行身份兜底（v9.48）：promoted 行在点击/展开瞬间 mEntryAdapter.getSbn()
+     * 会读出 null（v9.41 诊断 ownMusic=false 的根因），此时用 CardRestyle
+     * 注入的自绘视图 tag（lnk_chip_*）辨认自己的行——tag 挂在行内容视图树里，
+     * 不依赖 SBN 生命周期。
+     */
+    private fun isOwnRowByTag(row: android.view.View): Boolean =
+        row is android.view.ViewGroup && (
+            row.findViewWithTag<android.view.View>("lnk_chip_title") != null ||
+                row.findViewWithTag<android.view.View>("lnk_chip_art") != null
+            )
+
     /** 诊断只打一次，避免刷屏 */
     @Volatile
     private var shadeRowDiagLogged = false
@@ -785,44 +856,67 @@ class SystemUiHook(
     private fun evaluateShadeRowHide(view: android.view.View) {
         val rowClass = shadeRowClassOrNull() ?: return
         if (view.javaClass != rowClass) return
-        val sbn = sbnOfRow(view) ?: run {
+        val sbn = sbnOfRow(view)
+        // v9.48：SBN 读不出时用自绘卡 tag 兜底辨认（点击展开瞬间 SBN 会丢失）
+        val ownByTag = sbn == null && isOwnRowByTag(view)
+        if (sbn == null && !ownByTag) {
             if (!shadeRowDiagLogged) {
                 shadeRowDiagLogged = true
                 log.w("SHADE.ROW.HIDE：命中通知行但读不到 SBN（mEntryAdapter/getEntry 均失败）")
             }
             return
         }
-        if (sbn.packageName != MODULE_PACKAGE) return
-        when (sbn.id) {
-            1003, 9999 -> Unit // 音乐主卡 + 分组摘要
-            else -> return
+        if (sbn != null) {
+            if (sbn.packageName != MODULE_PACKAGE) return
+            when (sbn.id) {
+                1003, 9999 -> Unit // 音乐主卡 + 分组摘要
+                else -> return
+            }
         }
         if (!shadeRowDiagLogged) {
             shadeRowDiagLogged = true
-            log.mark("SHADE.ROW.HIDE：读到自家行（id=${sbn.id}），开始隐藏通知栏卡片")
+            log.mark(
+                "SHADE.ROW.HIDE：读到自家行（id=${sbn?.id ?: "tag兜底"}），开始隐藏通知栏卡片"
+            )
         }
+        // v9.50：记下自家行引用，CHIP.TAP 放行时用（弱引用防泄漏）
+        lastOwnRowRef = java.lang.ref.WeakReference(view)
 
-        // ============ 宿主分流（v9.40 最终方案）============
+        // ============ 宿主分流 + 展开放行（v9.48）============
         //
-        // 三轮真机实测收敛出的事实：
-        //   · 行 VISIBLE → chip 有歌名、点 chip 有内容，但通知列表泄出卡片；
-        //   · 行 GONE   → 列表干净，但 chip 跟着瞎掉（v9.37 真机）；
-        //   · 点 chip 根本不走 setUserExpanded/setChildrenExpanded
-        //     （v9.39 诊断版实测：点击窗口内两条 setter 零调用）。
-        // 也就是说行和 chip 共享同一份视图状态，全局 GONE/VISIBLE 必然顾此失彼。
-        //
-        // 解法：按**当前宿主**分流 ——
-        //   · 行挂在通知列表（NotificationStackScrollLayout）里 → GONE（列表干净）；
-        //   · 行挂在其它宿主（chip / 展开承载）或已脱离列表 → VISIBLE（chip 正常）。
-        // VisGuard（setVisibility 兜底）里已有同样的 inStack 判别，两处口径一致。
+        // v9.47 真机实锤（dumpsys SystemUIService + 模块日志）：
+        //   · 收起态行被我们 GONE（visibility=8，是全列表唯一 GONE 的行，
+        //     其它行都是系统息屏用的 INVISIBLE=4）；
+        //   · 同一行 isShowingExpanded=true —— 系统把它当"点开后的展开卡"用；
+        //   · 点 chip 展开瞬间 sbnOfRow 读出 null（v9.41 已实锤 ownMusic=false），
+        //     老代码识别不了身份 → 没有任何恢复触发 → 行保持 GONE → 展开空白。
+        // 解法：宿主分流 + 展开请求放行——
+        //   · 点开（setUserExpanded(true)，mUserExpanded=true / lnUserExpandReq=true）
+        //     → 放行 VISIBLE；
+        //   · 收起（setUserExpanded(false)）→ 重新 GONE；
+        //   · 不在通知列表（chip 宿主 / 游离 parent=null）→ VISIBLE。
         val inShadeList = view.isDescendantOfShadeList()
+        val mUserExpanded = runCatching {
+            XposedHelpers.getBooleanField(view, "mUserExpanded")
+        }.getOrDefault(false)
+        val reqField = runCatching {
+            XposedHelpers.getAdditionalInstanceField(view, "lnUserExpandReq") as? Boolean
+        }.getOrNull() ?: false
+        val reqAt = runCatching {
+            XposedHelpers.getAdditionalInstanceField(view, "lnUserExpandReqAt") as? Long
+        }.getOrNull() ?: 0L
+        // v9.49：点击请求 15 秒时效——点 chip 后系统开 shade、行 rebind 都会
+        // 重评，时效防止一次性请求把"下次下拉"也放行。
+        val reqFresh = reqField &&
+            android.os.SystemClock.elapsedRealtime() - reqAt < 15_000L
+        val userExpandReq = mUserExpanded || reqFresh
         val hide = com.example.livenotification.ShadeHideSettings.readEnabledForHook() &&
-            inShadeList
+            inShadeList && !userExpandReq
         if (!shadeRowHostLogged) {
             shadeRowHostLogged = true
             log.i(
-                "SHADE.ROW.HIDE 宿主判定：id=${sbn.id} inShadeList=$inShadeList " +
-                    "parent=${view.parent?.javaClass?.name}"
+                "SHADE.ROW.HIDE 宿主判定：id=${sbn?.id ?: "?"} inShadeList=$inShadeList " +
+                    "userExpandReq=$userExpandReq parent=${view.parent?.javaClass?.name}"
             )
         }
         if (hide) {
@@ -934,6 +1028,15 @@ class SystemUiHook(
                             //（行实例复用/recycle 后标记可能丢失，这里兜底）
                             val rowClass = shadeRowClassCache
                             if (rowClass != null && v.javaClass == rowClass) {
+                                // v9.49：系统把行按回 INVISIBLE（shade 收起/息屏）
+                                // = 展开会话结束，清掉点击放行请求，防止下次下拉泄卡
+                                if (visibility == android.view.View.INVISIBLE) {
+                                    runCatching {
+                                        XposedHelpers.setAdditionalInstanceField(
+                                            v, "lnUserExpandReq", false
+                                        )
+                                    }
+                                }
                                 evaluateShadeRowHide(v)
                                 if (v.visibility == android.view.View.GONE) return
                             }
