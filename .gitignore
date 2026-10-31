@@ -9,3 +9,19 @@
 .cxx/
 /app/build/
 /app/release/
+
+# 本地调试产物 / 版权与隐私敏感内容，禁止入库（2026-10-31 侵权审查）
+.backup/
+shots/
+.workbuddy/
+*.stackdump
+*.db
+tools/**/*.png
+tools/**/*.jpg
+tools/**/*.log
+tools/**/*.txt
+tools/**/*.xml
+tools/capture/
+tools/fw/
+tools/lspfix/dbfix/
+tools/lspfix/deploy*.db
